@@ -214,32 +214,84 @@ fn a_p2p_port_in_use_exits_7() {
     drop(held);
 }
 
-/// Only `die` ends the process with a code: any other exit would skip the
-/// log flush or the R3 code
+/// Only `os_exit` (reached through `die`, `main`'s panic-101 guard, and
+/// `exit_after_stop`'s clean-0 path) calls `std::process::exit`. `libc::_exit`
+/// is allowed only at the canonical `os_exit` / `fork()` / async-signal-safe /
+/// startup-deadline watchdog sites so no unexpected path bypasses log flushing.
 #[test]
 fn no_other_exit_path_in_the_crate() {
+    use std::collections::BTreeMap;
+
     // Split, so this file does not match itself if it is ever moved into src
-    let needle = concat!("process", "::exit");
-    let mut stack = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
-    let mut found = Vec::new();
+    let process_exit = concat!("process", "::exit");
+    let libc_exit = concat!("libc::", "_exit");
+    let os_exit_call = concat!("os_", "exit(");
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut stack = vec![src_root.clone()];
+    let mut process_exit_sites = Vec::new();
+    let mut libc_exit_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut libc_exit_sites = Vec::new();
+    let mut os_exit_sites = Vec::new();
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 stack.push(path);
             } else if path.extension().is_some_and(|e| e == "rs") {
+                let rel = path
+                    .strip_prefix(&src_root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let is_main = rel == "main.rs";
                 let text = std::fs::read_to_string(&path).unwrap();
                 for (n, line) in text.lines().enumerate() {
-                    if line.contains(needle) {
-                        found.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
+                    let loc = format!("{}:{}: {}", path.display(), n + 1, line.trim());
+                    if line.contains(process_exit) {
+                        process_exit_sites.push((is_main, loc.clone()));
+                    }
+                    if line.contains(libc_exit) {
+                        *libc_exit_counts.entry(rel.clone()).or_insert(0) += 1;
+                        libc_exit_sites.push((rel.clone(), loc.clone()));
+                    }
+                    if line.contains(os_exit_call) {
+                        os_exit_sites.push((is_main, loc));
                     }
                 }
             }
         }
     }
+    assert_eq!(
+        process_exit_sites.len(),
+        1,
+        "process::exit must exist only inside os_exit in src/main.rs: {process_exit_sites:?}"
+    );
     assert!(
-        found.is_empty(),
-        "exits that bypass die():\n{}",
-        found.join("\n")
+        process_exit_sites[0].0,
+        "process::exit outside src/main.rs: {:?}",
+        process_exit_sites[0].1
+    );
+    let expected_libc_exit: BTreeMap<String, usize> = [
+        ("crash.rs", 1usize),
+        ("main.rs", 2),
+        ("signals.rs", 3),
+        ("startup_bound.rs", 1),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    assert_eq!(
+        libc_exit_counts, expected_libc_exit,
+        "unexpected libc::_exit sites (must stay confined to os_exit, daemon fork parent, signal handlers, and startup watchdog): {libc_exit_sites:?}"
+    );
+    assert!(
+        os_exit_sites.iter().all(|(is_main, _)| *is_main),
+        "os_exit outside src/main.rs: {os_exit_sites:?}"
+    );
+    // 1 `fn os_exit(` definition + 3 canonical exit paths (`die`, panic 101, clean 0)
+    assert_eq!(
+        os_exit_sites.len(),
+        4,
+        "unexpected os_exit site count in src/main.rs: {os_exit_sites:?}"
     );
 }

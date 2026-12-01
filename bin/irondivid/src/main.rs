@@ -177,6 +177,12 @@ fn die(code: i32, reason: std::fmt::Arguments<'_>) -> ! {
         console!("{}", reason);
     }
     flush_log();
+    os_exit(code)
+}
+
+/// Terminate the process immediately without running C++ static destructors or
+/// dropping the Tokio runtime (which could join RocksDB pools without deadline).
+fn os_exit(code: i32) -> ! {
     #[cfg(unix)]
     unsafe {
         libc::_exit(code)
@@ -4507,8 +4513,10 @@ fn snapshot_command(config: &NodeConfig, args: &Args) -> Result<()> {
         if let Some(signer) = &args.snapshot_signer {
             let signed = snapshot_sig::verify_dir(dir, signer)?;
             if let Some(expected) = args.snapshot_root.as_deref() {
-                anyhow::ensure!(expected.eq_ignore_ascii_case(&signed.root_hash),
-                    "signed snapshot root does not match the requested root");
+                anyhow::ensure!(
+                    expected.eq_ignore_ascii_case(&signed.root_hash),
+                    "signed snapshot root does not match the requested root"
+                );
             }
             authenticated_root = Some(signed.root_hash.clone());
             console_out!(
@@ -4521,7 +4529,9 @@ fn snapshot_command(config: &NodeConfig, args: &Args) -> Result<()> {
             dir,
             &config.chainstate_path(),
             storage_params(config),
-            authenticated_root.as_deref().or(args.snapshot_root.as_deref()),
+            authenticated_root
+                .as_deref()
+                .or(args.snapshot_root.as_deref()),
         )
         .context("snapshot import failed")?;
         console_out!(
@@ -4859,12 +4869,7 @@ fn main() {
             runs_log::exit(101, "Error: the node's main task panicked");
             error!("Error: the node's main task panicked");
             flush_log();
-            #[cfg(unix)]
-            unsafe {
-                libc::_exit(101)
-            }
-            #[cfg(not(unix))]
-            std::process::exit(101)
+            os_exit(101)
         }
     }
 }
@@ -4891,12 +4896,7 @@ fn exit_after_stop(runtime: tokio::runtime::Runtime, result: Result<()>) -> ! {
             events::event("stop", "clean=yes");
             runs_log::exit(0, "stopped");
             flush_log();
-            #[cfg(unix)]
-            unsafe {
-                libc::_exit(0)
-            }
-            #[cfg(not(unix))]
-            std::process::exit(0)
+            os_exit(0)
         }
         // In debug.log as well: on a -daemon node the console is that file,
         // but a foreground node's only record would be a lost terminal (D3)
@@ -7173,6 +7173,7 @@ mod option_coverage_tests {
         "litemode",
         "budgetvotemode",
         "mocktime",
+        "manual_fork",
         "testsafemode",
         "disablesafemode",
     ];

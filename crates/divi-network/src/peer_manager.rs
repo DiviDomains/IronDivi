@@ -17,7 +17,7 @@ use crate::connection::Connection;
 use crate::constants::Magic;
 use crate::error::NetworkError;
 use crate::message::{InvItem, InvType};
-use crate::peer::{PeerEvent, PeerHandle, PeerId};
+use crate::peer::{PeerEvent, PeerHandle, PeerId, SendKind};
 use crate::scoring::{Misbehavior, MisbehaviourOutcome, PeerScoring};
 use crate::NetworkMessage;
 use divi_primitives::hash::Hash256;
@@ -137,45 +137,16 @@ pub enum DialRule {
     Automatic,
 }
 
-/// Divi Core CNetAddr::GetGroup for an IP address: /16 for IPv4 (also when
-/// mapped into IPv6), /32 for IPv6; local addresses form one group and
-/// unroutable ones another
+/// Divi Core `CNetAddr::GetGroup` (netbase.cpp:952-1010) for an IP address,
+/// delegated directly to `addrbook::group` so outbound dial exclusion and the
+/// address book share the exact same group partition (/16 IPv4 & 6to4/Teredo,
+/// /32 IPv6, /36 he.net, /52 OnionCat Tor, and a single unroutable group).
 fn net_group(ip: IpAddr) -> Vec<u8> {
-    let ip = match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
-        v4 => v4,
+    let bytes = match ip {
+        IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+        IpAddr::V6(v6) => v6.octets(),
     };
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            if v4.is_loopback() || v4.is_unspecified() {
-                vec![0]
-            } else if v4.is_private()
-                || v4.is_link_local()
-                || v4.is_documentation()
-                || (o[0] == 100 && (o[1] & 0xc0) == 64)
-                || (o[0] == 198 && (o[1] & 0xfe) == 18)
-            {
-                vec![1]
-            } else {
-                vec![4, o[0], o[1]]
-            }
-        }
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            if v6.is_loopback() || v6.is_unspecified() {
-                vec![0]
-            } else if (s[0] & 0xfe00) == 0xfc00
-                || (s[0] & 0xffc0) == 0xfe80
-                || (s[0] == 0x2001 && s[1] == 0x0db8)
-            {
-                vec![1]
-            } else {
-                let o = v6.octets();
-                vec![6, o[0], o[1], o[2], o[3]]
-            }
-        }
-    }
+    crate::addrbook::group(&bytes)
 }
 
 impl Default for PeerManagerConfig {
@@ -1192,11 +1163,9 @@ impl PeerManager {
                         }
                         if self.can_connect_outbound() {
                             // A seed address dialled at once: as from the
-                            // book, not in a network -onlynet left out
-                            // (net.cpp:1164-1165)
-                            if local.is_limited(&addr.ip())
-                                || !self.claim_dial(addr, DialRule::Automatic)
-                            {
+                            // book, routable and not in a network -onlynet
+                            // left out (net.cpp:1164-1165)
+                            if !self.admit_seed_dial(&local, addr) {
                                 continue;
                             }
                             debug!("Discovered peer: {}", crate::peer_log::address(addr));
@@ -1343,6 +1312,15 @@ impl PeerManager {
     /// Whether a dial to `addr` is under way
     pub fn is_dialling(&self, addr: &SocketAddr) -> bool {
         self.connecting_addrs.read().contains(addr)
+    }
+
+    /// Check whether a DNS-seed candidate may be dialled automatically:
+    /// skip unroutable addresses, `-onlynet`-excluded networks, and any
+    /// already-held outbound `net_group`.
+    fn admit_seed_dial(&self, local: &crate::local::LocalAddresses, addr: SocketAddr) -> bool {
+        crate::local::is_routable(&addr.ip())
+            && !local.is_limited(&addr.ip())
+            && self.claim_dial(addr, DialRule::Automatic)
     }
 
     /// Dial `addr` once, now (RPC `addnode … onetry`)
@@ -1684,17 +1662,19 @@ impl PeerManager {
         let handle = peers
             .get(&peer_id)
             .ok_or(NetworkError::PeerNotFound(peer_id))?;
-        handle.try_enqueue(msg, true).map_err(|e| match *e {
-            tokio::sync::mpsc::error::TrySendError::Full(_) => NetworkError::RateLimitExceeded,
-            tokio::sync::mpsc::error::TrySendError::Closed(_) => NetworkError::Disconnected,
-        })
+        handle
+            .try_enqueue(msg, SendKind::Gossip)
+            .map_err(|e| match *e {
+                tokio::sync::mpsc::error::TrySendError::Full(_) => NetworkError::RateLimitExceeded,
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => NetworkError::Disconnected,
+            })
     }
 
     /// Broadcast a message to all connected peers
     pub fn broadcast(&self, msg: NetworkMessage) {
         let peers = self.peers_r();
         for (peer_id, handle) in peers.iter() {
-            if let Err(e) = handle.try_enqueue(msg.clone(), true) {
+            if let Err(e) = handle.try_enqueue(msg.clone(), SendKind::Gossip) {
                 debug!("Failed to broadcast to peer {}: {}", peer_id, e);
             }
         }
@@ -1722,7 +1702,7 @@ impl PeerManager {
         // No per-block line: an announce line would mark own blocks (A11)
         let peers = self.peers_r();
         for (peer_id, handle) in peers.iter() {
-            if let Err(e) = handle.try_enqueue(msg.clone(), true) {
+            if let Err(e) = handle.try_enqueue(msg.clone(), SendKind::Gossip) {
                 debug!("Failed to send block inv to peer {}: {}", peer_id, e);
             }
         }
@@ -1746,7 +1726,7 @@ impl PeerManager {
             {
                 continue;
             }
-            if let Err(e) = handle.try_enqueue(msg.clone(), true) {
+            if let Err(e) = handle.try_enqueue(msg.clone(), SendKind::Gossip) {
                 debug!("Failed to send block inv to peer {}: {}", peer_id, e);
             }
         }
@@ -1762,7 +1742,7 @@ impl PeerManager {
         let peers = self.peers_r();
         for (peer_id, handle) in peers.iter() {
             if *peer_id != exclude {
-                if let Err(e) = handle.try_enqueue(msg.clone(), true) {
+                if let Err(e) = handle.try_enqueue(msg.clone(), SendKind::Gossip) {
                     debug!("Failed to send block inv to peer {}: {}", peer_id, e);
                 }
             }
@@ -1785,9 +1765,12 @@ impl PeerManager {
             .map(|h| h.stats.send_queued_bytes.load(Ordering::Relaxed))
     }
 
-    /// Queue a message for `peer_id` without waiting
+    /// Queue a required protocol message for `peer_id` without waiting.
     pub fn try_send_to_peer(&self, peer_id: PeerId, msg: NetworkMessage) -> TrySend {
-        match self.try_queue(peer_id, msg) {
+        let Some(handle) = self.peers_r().get(&peer_id).cloned() else {
+            return TrySend::Gone;
+        };
+        match handle.try_enqueue(msg, SendKind::Required) {
             Ok(()) => TrySend::Sent,
             Err(e) if matches!(*e, tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                 TrySend::Full
@@ -1796,7 +1779,8 @@ impl PeerManager {
         }
     }
 
-    /// Like try_send_to_peer, but return ownership so a deferred response can resume.
+    /// Queue a deferred bulk response (`getdata`) for `peer_id`, returning ownership
+    /// when at `-maxsendbuffer` so the responder can resume once drained.
     pub fn try_queue(
         &self,
         peer_id: PeerId,
@@ -1807,7 +1791,7 @@ impl PeerManager {
                 msg,
             )));
         };
-        handle.try_send(msg)
+        handle.try_enqueue(msg, SendKind::Deferred)
     }
 
     /// The node missed messages it cannot count: every peer may be read again
@@ -1822,7 +1806,7 @@ impl PeerManager {
         let peers = self.peers_r();
         for (peer_id, handle) in peers.iter() {
             if *peer_id != exclude {
-                if let Err(e) = handle.try_enqueue(msg.clone(), true) {
+                if let Err(e) = handle.try_enqueue(msg.clone(), SendKind::Gossip) {
                     debug!("Failed to broadcast to peer {}: {}", peer_id, e);
                 }
             }
@@ -2290,6 +2274,22 @@ mod tests {
         assert_eq!(pm.send_queued(id), Some(size));
     }
 
+    #[test]
+    fn required_control_frame_succeeds_while_deferred_is_at_send_buffer_limit() {
+        let pm = PeerManager::new(Default::default());
+        let mut peer = test_handle("127.0.0.1:1", false);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        peer.tx = tx;
+        let (id, stats) = (peer.id, Arc::clone(&peer.stats));
+        pm.insert_test_peer(peer);
+        let watermark = crate::buffers::max_send_buffer();
+        stats.send_queued_bytes.store(watermark, Ordering::Relaxed);
+        stats.deferred_peak.store(watermark, Ordering::Relaxed);
+        assert!(pm.try_queue(id, NetworkMessage::Pong(1)).is_err());
+        pm.send_required(id, NetworkMessage::Pong(2)).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(NetworkMessage::Pong(2))));
+    }
+
     /// A dial that finishes while a second is being claimed (connect_peer stores
     /// the peer, then drops the address from the dialled set) must not let the
     /// second through: Divi Core's OpenNetworkConnection finds the node with the
@@ -2397,7 +2397,7 @@ mod tests {
 
     #[test]
     fn net_groups_are_divi_core_s() {
-        assert_eq!(net_group("1.2.3.4".parse().unwrap()), vec![4, 1, 2]);
+        assert_eq!(net_group("1.2.3.4".parse().unwrap()), vec![1, 1, 2]);
         assert_eq!(
             net_group("1.2.3.4".parse().unwrap()),
             net_group("::ffff:1.2.200.1".parse().unwrap())
@@ -2415,6 +2415,15 @@ mod tests {
             net_group("192.168.1.1".parse().unwrap())
         );
         assert_eq!(
+            net_group("127.0.0.1".parse().unwrap()),
+            net_group("10.0.0.1".parse().unwrap())
+        );
+        // he.net /36: same /36 matches, distinct /36s differ
+        assert_eq!(
+            net_group("2001:470:1:2::1".parse().unwrap()),
+            net_group("2001:470:0:9::1".parse().unwrap())
+        );
+        assert_ne!(
             net_group("2001:470:1:2::1".parse().unwrap()),
             net_group("2001:470:ffff::1".parse().unwrap())
         );
@@ -2472,17 +2481,16 @@ mod tests {
         }
     }
 
-    /// L2: the group the automatic dial rule keeps one outbound peer in
-    /// (`net_group`) partitions addresses as Core's `setConnected` of
-    /// `GetGroup` does (net.cpp:1136-1154) for IPv4 /16, mapped IPv4 and
-    /// ordinary IPv6 /32, but not for the tunnelled and special prefixes listed
-    /// here, which are therefore recorded, not claimed as parity (open, D4).
-    /// Unroutable addresses never reach the dial rule: the book refuses them.
+    /// L2 / O3: the automatic dial exclusion group (`net_group`) matches Divi
+    /// Core's `CNetAddr::GetGroup` (netbase.cpp:952-1010) identically across
+    /// IPv4 /16, mapped IPv4, IPv6 /32, 6to4, Teredo, he.net /36, Tor,
+    /// loopback, RFC1918, and unroutable addresses.
     #[test]
     fn dial_groups_against_core_get_group() {
         let cases = core_group_cases();
         let mut differ = Vec::new();
         for (a, core_a) in &cases {
+            assert_eq!(&net_group(a.parse().unwrap()), core_a, "{a}");
             for (b, core_b) in &cases {
                 if a >= b {
                     continue;
@@ -2494,54 +2502,55 @@ mod tests {
                 }
             }
         }
-        differ.sort();
-        let mut expected = vec![
-            // Core: one /16 with 1.2.x.x. Here: a separate /32
-            ("1.2.200.9", "2002:102:304::1", true),
-            ("1.2.3.4", "2002:102:304::1", true),
-            ("2002:102:304::1", "::ffff:1.2.7.7", true),
-            // Core: two he.net /36 groups. Here: one /32
-            ("2001:470:1:2::3", "2001:470:1f00::1", false),
-            // Core: two Tor groups. Here: both "private", with RFC1918/4193
-            ("fd87:d87e:eb43:1234::1", "fd87:d87e:eb43:f234::1", false),
-        ];
-        // Core: every unroutable address in one group. Here: loopback apart
-        // from private and link-local ranges, and Tor counted with the private
-        for loopback in ["127.0.0.1", "::1"] {
-            for other in [
-                "10.1.2.3",
-                "192.168.1.1",
-                "172.16.0.1",
-                "169.254.1.1",
-                "fe80::1",
-            ] {
-                expected.push(if loopback < other {
-                    (loopback, other, true)
-                } else {
-                    (other, loopback, true)
-                });
-            }
+        assert!(
+            differ.is_empty(),
+            "dial group differs from Core: {differ:?}"
+        );
+    }
+
+    #[test]
+    fn outbound_dial_exclusion_enforces_core_tunnel_he_and_tor_groups() {
+        let pm = PeerManager::new(Default::default());
+        let local = crate::local::LocalAddresses::new(true, true, 51472);
+
+        // 1. Native IPv4 1.2.3.4 excludes 6to4 (2002:102:304::1) and a /16 sibling,
+        //    and native IPv4 192.0.x.x excludes Teredo (2001:0:4136:e378:8000:63bf:3fff:fdd2
+        //    whose inverted embedded IPv4 is 192.0.2.45).
+        assert!(pm.claim_dial(sa("1.2.3.4:51472"), DialRule::Automatic));
+        assert!(!pm.claim_dial(sa("[2002:102:304::1]:51472"), DialRule::Automatic));
+        assert!(!pm.claim_dial(sa("1.2.99.9:51472"), DialRule::Automatic));
+
+        assert!(pm.claim_dial(sa("192.0.10.20:51472"), DialRule::Automatic));
+        assert!(!pm.claim_dial(
+            sa("[2001:0:4136:e378:8000:63bf:3fff:fdd2]:51472"),
+            DialRule::Automatic
+        ));
+
+        // 2. Hurricane Electric he.net /36: distinct /36s are allowed simultaneously,
+        //    same /36 is excluded.
+        assert!(pm.claim_dial(sa("[2001:470:1:2::3]:51472"), DialRule::Automatic));
+        assert!(!pm.claim_dial(sa("[2001:470:0:99::1]:51472"), DialRule::Automatic));
+        assert!(pm.claim_dial(sa("[2001:470:1f00::1]:51472"), DialRule::Automatic));
+
+        // 3. OnionCat Tor /52: distinct /52s are allowed without colliding with RFC1918/loopback.
+        assert!(pm.claim_dial(sa("[fd87:d87e:eb43:1234::1]:51472"), DialRule::Automatic));
+        assert!(!pm.claim_dial(sa("[fd87:d87e:eb43:1fff::9]:51472"), DialRule::Automatic));
+        assert!(pm.claim_dial(sa("[fd87:d87e:eb43:f234::1]:51472"), DialRule::Automatic));
+
+        // 4. DNS-seed routability filter skips unroutable addresses before claiming a dial,
+        //    so unroutable seed entries cannot burn or pollute the group set.
+        for bad in [
+            "127.0.0.1:51472",
+            "10.0.0.1:51472",
+            "[::1]:51472",
+            "[fc00::1]:51472",
+        ] {
+            assert!(
+                !pm.admit_seed_dial(&local, sa(bad)),
+                "unroutable {bad} admitted"
+            );
         }
-        for tor in ["fd87:d87e:eb43:1234::1", "fd87:d87e:eb43:f234::1"] {
-            for private in [
-                "10.1.2.3",
-                "192.168.1.1",
-                "172.16.0.1",
-                "169.254.1.1",
-                "fe80::1",
-            ] {
-                expected.push(if tor < private {
-                    (tor, private, false)
-                } else {
-                    (private, tor, false)
-                });
-            }
-        }
-        expected.sort();
-        assert_eq!(differ, expected);
-        for ip in ["127.0.0.1", "10.1.2.3", "fe80::1", "169.254.1.1"] {
-            assert!(!crate::local::is_routable(&ip.parse().unwrap()), "{ip}");
-        }
+        assert!(pm.admit_seed_dial(&local, sa("8.8.4.4:51472")));
     }
 
     /// A manager whose dials go to a proxy on a closed local port: nothing

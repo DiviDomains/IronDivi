@@ -144,11 +144,8 @@ pub enum HeaderValidationError {
 /// Note: For PoS blocks, we can't validate the stake proof from headers alone.
 /// Full validation happens when we receive the full block.
 fn validate_header(header: &BlockHeader, height: u32) -> Result<(), HeaderValidationError> {
-    // Check timestamp not too far in future
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as u32;
+    // Check timestamp not too far in future (adjusted network clock)
+    let now = divi_primitives::clock::adjusted_now().max(0) as u32;
 
     if header.time > now + MAX_FUTURE_TIME {
         return Err(HeaderValidationError::TimestampTooFarInFuture {
@@ -746,13 +743,28 @@ impl BlockSync {
                 .collect();
             candidates.sort_unstable();
             let mut started = self.sync_started_peers.write();
+            let mut started_preferred = started
+                .iter()
+                .any(|id| peers.get(id).is_some_and(SyncPeer::preferred));
             candidates
                 .into_iter()
                 .filter(|id| {
-                    if started.contains(id) || !(started.is_empty() || recent) {
+                    if started.contains(id) {
+                        return false;
+                    }
+                    let is_pref = peers.get(id).is_some_and(SyncPeer::preferred);
+                    let allow = if have_preferred {
+                        !started_preferred || recent
+                    } else {
+                        started.is_empty() || recent
+                    };
+                    if !allow {
                         return false;
                     }
                     started.insert(*id);
+                    if is_pref {
+                        started_preferred = true;
+                    }
                     true
                 })
                 .collect()
@@ -909,14 +921,22 @@ impl BlockSync {
         }
     }
 
-    /// Rotate over live full peers, never ranking their unverified heights.
+    /// Rotate over live full peers, preferring outbound/whitelisted peers over
+    /// unpreferred inbound connections while never ranking unverified heights.
     fn select_sync_peer(&self) -> Option<PeerId> {
         let mut peers = self.peer_manager.full_history_peers();
         let handshaken = self.peer_heights.read();
-        peers
-            .retain(|id| handshaken.contains_key(id) && !self.peer_manager.waiting_for_sporks(*id));
+        peers.retain(|id| {
+            handshaken.contains_key(id)
+                && !self.peer_manager.waiting_for_sporks(*id)
+                && !self.peer_manager.is_one_shot(*id)
+        });
         drop(handshaken);
-        peers.sort_unstable();
+        peers.sort_by_key(|id| {
+            let unpreferred =
+                self.peer_manager.is_inbound(*id) && !self.peer_manager.is_whitelisted(*id);
+            (unpreferred, *id)
+        });
         let mut stalled = self.stalled_sync_peers.write();
         if let Some(peer) = peers.iter().find(|id| !stalled.contains(*id)) {
             return Some(*peer);
@@ -4660,6 +4680,44 @@ mod tests {
         assert_eq!(getblocks_recipients(&mut rxs), vec![1]);
         sync.begin_syncing_with_peer(2, full_node(true)).await;
         assert!(getblocks_recipients(&mut rxs).is_empty()); // old tip: one sync peer
+    }
+
+    #[tokio::test]
+    async fn outbound_peer_is_asked_and_selected_even_after_inbound_peers() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(ChainDatabase::open(dir.path()).unwrap());
+        let params = ChainParams::for_network(
+            divi_storage::NetworkType::Regtest,
+            divi_primitives::ChainMode::Divi,
+        );
+        let chain = Arc::new(Chain::new(db, params).unwrap());
+        let pm = PeerManager::new(Default::default());
+        let mut rxs = HashMap::new();
+        for (id, inbound) in [(1u64, true), (2u64, true), (3u64, false)] {
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            let stats = crate::peer::LivePeerStats::default();
+            stats
+                .services
+                .store(crate::constants::services::NODE_NETWORK, Ordering::Relaxed);
+            pm.insert_test_peer(crate::peer::PeerHandle {
+                id,
+                addr: format!("127.0.0.1:{}", 51470 + id).parse().unwrap(),
+                tx,
+                inbound,
+                stats: Arc::new(stats),
+            });
+            rxs.insert(id, rx);
+        }
+        let sync = BlockSync::new(chain, pm);
+        sync.update_peer_height(1, 0);
+        sync.update_peer_height(2, 0);
+        sync.update_peer_height(3, 1);
+        sync.begin_syncing_with_peer(1, full_node(true)).await;
+        sync.begin_syncing_with_peer(2, full_node(true)).await;
+        assert_eq!(getblocks_recipients(&mut rxs), vec![1]);
+        sync.begin_syncing_with_peer(3, full_node(false)).await;
+        assert_eq!(getblocks_recipients(&mut rxs), vec![3]);
+        assert_eq!(sync.select_sync_peer(), Some(3));
     }
 
     /// Whether the best block is recent enough for every peer to be asked is

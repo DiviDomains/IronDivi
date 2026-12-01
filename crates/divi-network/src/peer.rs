@@ -261,6 +261,11 @@ pub struct LivePeerStats {
 
     /// Bytes queued for the peer and not yet written (Divi Core nSendSize)
     pub send_queued_bytes: AtomicU64,
+    /// Peak queue occupancy reached by deferred bulk responses (`getdata`).
+    /// Protocol control frames reserve `PROTOCOL_RESERVE_BYTES` above this
+    /// ceiling so a slow reader paused at `-maxsendbuffer` is not disconnected
+    /// when control frames (`getblocks`, `pong`, `reject`) are queued.
+    pub deferred_peak: AtomicU64,
     /// Serialize slot admission, never socket I/O. Optional producers cannot
     /// both observe the same spare slot or reserve the final protocol slot.
     send_admission: parking_lot::Mutex<()>,
@@ -369,9 +374,11 @@ impl LivePeerStats {
         ) {
             v = now;
         }
+        let new_used = v.saturating_sub(bytes);
+        self.deferred_peak.fetch_min(new_used, Ordering::Relaxed);
         // Room again: getdata waiting for this peer can be answered
         let max = crate::buffers::max_send_buffer();
-        if v >= max && v.saturating_sub(bytes) < max {
+        if v >= max && new_used < max {
             crate::buffers::send_space().notify_one();
         }
     }
@@ -444,6 +451,26 @@ pub struct PeerHandle {
     pub stats: std::sync::Arc<LivePeerStats>,
 }
 
+/// Headroom reserved above `-maxsendbuffer` (or the current deferred bulk peak)
+/// for required protocol control messages so slow `getdata` readers do not get
+/// disconnected by a concurrent `getblocks` or `pong`.
+const PROTOCOL_RESERVE_BYTES: u64 = 256 * 1024;
+
+/// Admission priority for an outbound peer queue frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SendKind {
+    /// Unsolicited gossip (`inv`, `addr`, `tx` relay): dropped before hitting
+    /// the `-maxsendbuffer` watermark and leaves channel slots for control/bulk traffic.
+    Gossip,
+    /// Resumable `getdata` bulk answers: stops at `-maxsendbuffer` so the
+    /// responder pauses until the peer drains, while leaving the last slot for
+    /// required control messages.
+    Deferred,
+    /// Directed protocol control traffic (`getblocks`, `pong`, `version`, `verack`,
+    /// `reject`, etc.): disconnects the peer only if even the protocol reserve is exhausted.
+    Required,
+}
+
 impl PeerHandle {
     /// Admit a message without waiting for the recipient.
     pub async fn send(
@@ -458,19 +485,32 @@ impl PeerHandle {
         &self,
         msg: NetworkMessage,
     ) -> Result<(), Box<mpsc::error::TrySendError<NetworkMessage>>> {
-        self.try_enqueue(msg, false)
+        self.try_enqueue(msg, SendKind::Required)
     }
 
     pub(crate) fn try_enqueue(
         &self,
         msg: NetworkMessage,
-        gossip: bool,
+        kind: SendKind,
     ) -> Result<(), Box<mpsc::error::TrySendError<NetworkMessage>>> {
         use mpsc::error::TrySendError;
         let size = msg.wire_size();
         let _admission = self.stats.send_admission.lock();
-        if gossip && self.tx.capacity() <= 1 && !self.tx.is_closed() {
-            return Err(Box::new(TrySendError::Full(msg)));
+        if !self.tx.is_closed() {
+            match kind {
+                SendKind::Gossip => {
+                    let cap_floor = if self.tx.max_capacity() > 2 { 2 } else { 1 };
+                    if self.tx.capacity() <= cap_floor {
+                        return Err(Box::new(TrySendError::Full(msg)));
+                    }
+                }
+                SendKind::Deferred => {
+                    if self.tx.max_capacity() > 2 && self.tx.capacity() <= 1 {
+                        return Err(Box::new(TrySendError::Full(msg)));
+                    }
+                }
+                SendKind::Required => {}
+            }
         }
         let permit = match self.tx.try_reserve() {
             Ok(permit) => permit,
@@ -478,21 +518,32 @@ impl PeerHandle {
             Err(TrySendError::Closed(())) => return Err(Box::new(TrySendError::Closed(msg))),
         };
         let max = crate::buffers::max_send_buffer();
-        // Reserve byte headroom and the last channel slot for protocol traffic.
-        // As in getdata, a required frame can cross the watermark once; a
-        // single legal block can itself be larger than -maxsendbuffer.
         // Admission is serialized; only the writer can reduce the charge here.
         let queued = &self.stats.send_queued_bytes;
         let used = queued.load(Ordering::Relaxed);
-        let fits = used.checked_add(size).is_some_and(|next| {
-            if gossip {
-                next <= max - max.div_ceil(8)
-            } else {
-                used == 0 || used < max
+        let fits = used.checked_add(size).is_some_and(|next| match kind {
+            SendKind::Gossip => next <= max - max.div_ceil(8),
+            SendKind::Deferred => used == 0 || used < max,
+            SendKind::Required => {
+                if used < max {
+                    self.stats.deferred_peak.fetch_min(used, Ordering::Relaxed);
+                }
+                let ceil = self
+                    .stats
+                    .deferred_peak
+                    .load(Ordering::Relaxed)
+                    .max(max)
+                    .saturating_add(PROTOCOL_RESERVE_BYTES);
+                used == 0 || used < ceil
             }
         });
         if !fits {
             return Err(Box::new(TrySendError::Full(msg)));
+        }
+        if kind == SendKind::Deferred {
+            self.stats
+                .deferred_peak
+                .fetch_max(used + size, Ordering::Relaxed);
         }
         queued.fetch_add(size, Ordering::Relaxed);
         permit.send(msg);
