@@ -111,3 +111,12 @@ These abort the C++ daemon; do not call them on a production node:
 3. ~~`getblock` `moneysupply`/`acc_checkpoint`~~ done (unit and chain tests; not yet compared against C++ in a harness run).
 4. ~~Error-code order differences (`sendtoaddress`, `setaccount`, `importaddress`, `removevault`, `lockunspent`) and `ban` with a bad IP~~ done (unit-tested in `error_code_order_matches_cpp`).
 5. Re-run the harness with a funded fixture wallet on both sides to verify the list-returning wallet RPCs.
+
+## Listener Access Matrix (`O4` / `G1`)
+
+`bin/irondivid/tests/listener_access_matrix.rs` and the listener crates enumerate and enforce the complete method-by-listener partition:
+
+- **JSON-RPC (`REGISTERED_METHODS`, `136` total):** partitioned into four disjoint WebUI/role buckets: `79` dispatched `READS`, `35` `WALLET_ACTIONS`, `5` dispatched `KEY_EXPORTS`, and `17` `OPERATOR_ONLY` methods (verified by `all_136_rpc_methods_partition_cleanly_across_listeners`, with the `55`-method `--disablewallet` `WALLET_METHODS` set and `SAFE_MODE_FORBIDDEN_METHODS` checked as subsets of `REGISTERED_METHODS`).
+- **Electrum (`ELECTRUM_METHODS`, `21` total; `ELECTRUM_INTERNAL_RPCS`, `4` internal RPCs):** `divi_electrum::session` accepts only the `21` listed Electrum methods and invokes only `getrawtransaction`, `sendrawtransaction`, `getnetworkinfo`, and `estimatefee` on behalf of unauthenticated Electrum clients.
+- **HTTP REST (`REST_ENDPOINTS`, `3` endpoints; `REST_INTERNAL_RPCS`, `3` internal RPCs):** `divi_rpc::rest` invokes only `getrawtransaction`, `getblock`, and `decoderawtransaction` (checked against `rest.rs` call sites by `rest::tests::rest_internal_rpcs_matches_call_sites`) and routes only `/rest/*` GET/POST reads without JSON-RPC execution.
+- **WebUI Gate & Live Loopback Enforcement:** `webui_gate_enforces_complete_method_and_state_matrix` checks all HTTP method and session-state transitions in `divi_webui::gate`, and `live_listeners_enforce_auth_whitelist_safemode_rest_and_electrum_boundaries` proves live HTTP 401/200/403/404/500 and Electrum boundary enforcement against started loopback listeners.

@@ -1,16 +1,34 @@
-# Dependency advisories: SQLite, `crypto-bigint`, `cggmp21`
+# Dependency advisories: `url`, `quinn-udp`, `curve25519-dalek`, SQLite, `crypto-bigint`, `cggmp21`
 
-Recorded against RustSec advisory-db revision `55e1c3dfbd834237a05bbbf7b50ba3b5be27b662`
-(2026-11-21), `Cargo.lock` of this tree. Re-run the checks below before every release.
+Recorded against `Cargo.lock` of this tree as verified by `tools/release-check.sh` on `hp1`
+(2026-12-01). Re-run the checks below before every release.
 
 | Advisory | Crate in lock | Reaches | Status |
 |---|---|---|---|
 | RUSTSEC-2026-0459 (SQLite WAL, uninitialised page-cache read) | `libsqlite3-sys` 0.30.1 → **0.39.1** (`rusqlite` 0.32 → **0.41**, bundled SQLite 3.54.x) | `divi-swap` store and input reservations (swap tools only) | **Fixed** (`>= 0.39.0`). |
+| RUSTSEC-2026-0592 (`Url::origin` nested `blob:` stack overflow) | `url` 2.5.8 → **2.5.9** | `divi-webui`, `divi-diag`, `irondivid`, swap tools | **Fixed** (`>= 2.5.9`). |
+| RUSTSEC-2026-0538 (`quinn-udp` advisory) | `quinn-udp` 0.5.14 → **0.5.16** | `quinn-udp` in `Cargo.lock` | **Fixed** (`>= 0.5.16`). |
+| RUSTSEC-2026-0620 (`curve25519-dalek` AVX-512 scalar multiplication bug, fixed `>= 5.1.0`) | `curve25519-dalek` **4.1.3** (via `x25519-dalek 2.0.1` → `age 0.11.1` → `divi-diag`) | `irondivid`, `irondivi-cli`, `divi-diag` | **Open upstream blocker; release tarball gate closed.** Details below. |
 | RUSTSEC-2026-0387 (`crypto-bigint` timing variability, fixed `>= 0.7.6`) | `crypto-bigint` 0.5.5 | `swap-chain-evm`, `swap-chain-xmr`, `divi-swap-xmr`, `divi-swapd`, `divi-swap` | **Unresolved; real-value xmr and usdc held.** |
 | RUSTSEC-2025-0127 (`cggmp21` presignatures, no fixed release) | `cggmp21` 0.6.3 | `divi-swap-xmr` (`jsig.rs`) | **Unresolved; real-value xmr held.** Applicability below. |
 
-`irondivid` and `irondivi-cli` link none of the three affected crates (`crypto-bigint` there is
-0.7.10, which is patched): `cargo deny check advisories` is clean for both roots.
+`irondivid` and `irondivi-cli` are clear of RUSTSEC-2026-0459, RUSTSEC-2026-0592, RUSTSEC-2026-0538,
+RUSTSEC-2026-0387 (`crypto-bigint` there is `0.7.10`), and RUSTSEC-2025-0127. Both shipped binaries
+still fail `tools/release-check.sh` (`cargo deny check advisories` and `cargo audit`) strictly on
+**RUSTSEC-2026-0620** (`curve25519-dalek` 4.1.3). `deny.toml` (`ignore = []`) and
+`tools/release-check.sh` remain untouched, and the release gate remains closed until upstream clears
+that transitive dependency.
+
+## `curve25519-dalek` 4.1.3 (RUSTSEC-2026-0620)
+
+`curve25519-dalek` 4.1.3 enters the shipped binary graph via `x25519-dalek` 2.0.1 and `age` 0.11.1 in
+`divi-diag` (`irondivid` and `irondivi-cli`). Per the RustSec advisory text: (a) for `4.0.0–4.1.3`, the
+affected AVX-512 backend is enabled only when compiled on `nightly` with runtime `avx512ifma` +
+`avx512vl` selection (builds on `stable` `rustc 1.100.0` are unaffected by the AVX-512 path), and (b)
+x-only multiplication used in `x25519-dalek` is unaffected. Because `deny.toml` sets `ignore = []` and
+`age` / `x25519-dalek` have not released against `curve25519-dalek >= 5.1.0` without ignoring
+advisories or vendoring/forking, this advisory stays **open** and `tools/release-check.sh` stays
+failed (`exit 1`) as the explicit release-gate blocker.
 
 ## SQLite
 
@@ -86,7 +104,7 @@ Enforcement:
   DB rather than silently dropping the binding. Do not roll back to pre-marker binaries.
 
 Residuals: `eth_chainId` is endpoint-asserted (no genesis-hash pin; an operator-run RPC that lies is
-out of scope). The maker records its own binding at accept and checks it before building and first sending its funding. The contract binding checks address continuity across restarts. It does not attest deployed bytecode. Recovery
+out of scope). The maker records its own binding at accept and checks it before building and first sending its funding. `UsdcBackend` also attests deployed `Erc20Htlc` runtime bytecode at the configured HTLC address via `eth_getCode` across configured endpoints (`matches_erc20_htlc_runtime`, ignoring only the 32-byte Swarm/IPFS metadata digest at offsets `[3429..3461]`) before admitting new quotes or locks, while keeping claims and refunds of funded swaps ungated and enforcing the `J2` admission hold before RPC inspection. Recovery
 signing still uses the advisory stack until it is replaced. btc, ltc, zec and divi do not link the
 affected crates and are not held.
 
@@ -100,6 +118,6 @@ and the same for `bin/divi-swap` are clean without ignores: a release of the sig
 cargo metadata --locked --format-version 1 >/dev/null
 cargo tree --locked -i crypto-bigint@0.5.5 -e normal,build --target all
 for p in irondivid irondivi-cli divi-swapd divi-swap; do
-  cargo deny --manifest-path bin/$p/Cargo.toml check advisories; done   # swap roots: 0387, 0127 expected
+  cargo deny --manifest-path bin/$p/Cargo.toml check advisories; done   # shipped roots: 0620 upstream blocker; swap roots: 0387, 0127 expected (plus 0620 if age/x25519-dalek in tree)
 cargo deny check bans licenses sources
 ```
