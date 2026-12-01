@@ -4404,13 +4404,14 @@ impl Chain {
                 }
                 None => {
                     // Reached chain tip - shouldn't normally happen
-                    // Fall back to start block if it has a generated modifier
-                    if kernel_confirmation_block.generated_stake_modifier {
+                    // Fall back to the last visited block if it generated a modifier
+                    // (LegacyPoSStakeModifierService.cpp:42).
+                    if pindex.generated_stake_modifier {
                         debug!(
-                            "Reached chain tip, using kernel block modifier 0x{:016x}",
-                            kernel_confirmation_block.stake_modifier
+                            "Reached chain tip, using last block modifier 0x{:016x}",
+                            pindex.stake_modifier
                         );
-                        return Ok(kernel_confirmation_block.stake_modifier);
+                        return Ok(pindex.stake_modifier);
                     }
                     return Ok(0);
                 }
@@ -9982,5 +9983,50 @@ mod tests {
             }
         }
         assert!(seen_mutated > 0);
+    }
+
+    #[test]
+    fn legacy_stake_modifier_tip_fallback_uses_last_visited_block() {
+        use divi_primitives::BlockHeader;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(ChainDatabase::open(dir.path()).unwrap());
+        let chain = Chain::new(
+            db,
+            ChainParams::for_network(NetworkType::Regtest, ChainMode::Divi),
+        )
+        .unwrap();
+        let genesis = chain.tip().unwrap();
+
+        let make_idx =
+            |height: u32, prev: &BlockIndex, time: u32, modifier: u64, generated: bool| {
+                let mut b = [0u8; 32];
+                b[..4].copy_from_slice(&height.to_le_bytes());
+                b[31] = 0x55;
+                let header = BlockHeader {
+                    version: 4,
+                    prev_block: prev.hash,
+                    merkle_root: Hash256::zero(),
+                    time,
+                    bits: 0x207fffff,
+                    nonce: height,
+                    accumulator_checkpoint: Hash256::zero(),
+                };
+                let mut idx = BlockIndex::from_header(&header, height, Some(prev));
+                idx.hash = Hash256::from_bytes(b);
+                idx.stake_modifier = modifier;
+                idx.generated_stake_modifier = generated;
+                idx
+            };
+
+        // Kernel confirmation block at height 1 did NOT generate a modifier, while
+        // the tip block at height 2 (within the selection interval) DID generate one.
+        let b1 = make_idx(1, &genesis, genesis.time + 60, 0x1111_2222_3333_4444, false);
+        let b2 = make_idx(2, &b1, genesis.time + 120, 0xdead_beef_cafe_babe, true);
+        chain.db.store_block_index(&b1).unwrap();
+        chain.db.store_block_index(&b2).unwrap();
+
+        let got = chain.get_stake_modifier_legacy(&b1).unwrap();
+        assert_eq!(got, 0xdead_beef_cafe_babe);
     }
 }
