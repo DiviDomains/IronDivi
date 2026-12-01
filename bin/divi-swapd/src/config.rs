@@ -168,10 +168,16 @@ pub struct BtcSection {
     pub fallback_esplora_url: Option<String>,
     /// Read `find_spend`, `htlc_output` and `confirmations` (what a claim or refund rests
     /// on) from the primary and the secondary endpoint, and treat any disagreement, or either
-    /// endpoint failing, as transient (retried, never acted on). Off by default: the secondary
-    /// is then only a failover. Needs two different endpoints (see [`BtcSection::endpoints`]).
+    /// endpoint failing, as transient (retried, never acted on). Off by default on testnets;
+    /// required on a mainnet profile (with two independent operators) unless
+    /// `allow_single_source = true`. Needs two different endpoints (see [`BtcSection::endpoints`]).
     #[serde(default)]
     pub quorum_reads: bool,
+    /// Let a mainnet profile start with `quorum_reads = false` or single-operator Esplora
+    /// endpoints, trusting a single source. Off by default; when used, a warning is logged at
+    /// every start.
+    #[serde(default)]
+    pub allow_single_source: bool,
     /// Reference (`op://…` or `credential:<name>`) to the maker's BTC key.
     pub key: String,
     /// Where the expiry sweep may start counting a dropped BTC lock's absent blocks:
@@ -1006,6 +1012,22 @@ impl DaemonConfig {
                 &["signet", "testnet", "regtest"],
             )?;
             b.validate_quorum_reads()?;
+            if self.profile == Profile::Mainnet {
+                let eps = b.endpoints()?;
+                if !b.quorum_reads {
+                    require_second_source(
+                        "btc",
+                        "[btc].quorum_reads is false",
+                        b.allow_single_source,
+                    )?;
+                } else if !divi_swap::operator::has_second_operator(&eps) {
+                    require_second_source(
+                        "btc",
+                        "[btc] Esplora endpoints share one operator",
+                        b.allow_single_source,
+                    )?;
+                }
+            }
         }
         if let Some(l) = &self.ltc {
             self.validate_mainnet_gate("ltc", &l.network, l.allow_mainnet, &["testnet"])?;
@@ -1170,7 +1192,7 @@ key = "credential:btc"
     fn good_mainnet_btc_only() -> String {
         GOOD.replace(
             "[btc]\nkey",
-            "[btc]\nnetwork = \"mainnet\"\nallow_mainnet = true\nkey",
+            "[btc]\nnetwork = \"mainnet\"\nallow_mainnet = true\nquorum_reads = true\nkey",
         )
     }
 
@@ -2730,8 +2752,8 @@ divi_fund_txids = ["ab"]
             .join("../../deploy/divi-swapd/divi-swapd.toml.example");
         let text = std::fs::read_to_string(&path).unwrap();
         DaemonConfig::parse(&text).unwrap();
-        // Both sections name the mainnet requirement and the waiver.
-        for section in ["[divi]", "[ltc]"] {
+        // Every counter/divi section documents the mainnet requirement and the waiver.
+        for section in ["[divi]", "[btc]", "[ltc]"] {
             let body = text.split(&format!("\n{section}\n")).nth(1).unwrap();
             let body = body.split("\n[").next().unwrap();
             assert!(
@@ -2739,5 +2761,57 @@ divi_fund_txids = ["ab"]
                 "{section}: {body}"
             );
         }
+    }
+
+    #[test]
+    fn btc_mainnet_requires_quorum_reads_and_independent_operator_unless_waived() {
+        let base_mainnet = GOOD
+            .replace(
+                "[divi]\nkey",
+                "[divi]\nnetwork = \"mainnet\"\nallow_mainnet = true\n\
+                 fallback_rpc_url = \"http://127.0.0.1:51473\"\nkey",
+            )
+            .replace(
+                "[btc]\nkey",
+                "[btc]\nnetwork = \"mainnet\"\nallow_mainnet = true\nkey",
+            );
+        let without_quorum = format!("profile = \"mainnet\"\n{base_mainnet}");
+        let err = DaemonConfig::parse(&without_quorum)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("[btc].quorum_reads") && err.contains("allow_single_source"),
+            "{err}"
+        );
+
+        let same_operator = format!(
+            "profile = \"mainnet\"\n{}",
+            base_mainnet.replace(
+                "[btc]\n",
+                "[btc]\nquorum_reads = true\nesplora_url = \"https://a.mempool.space/api\"\n\
+                 fallback_esplora_url = \"https://b.mempool.space/api\"\n",
+            )
+        );
+        let err = DaemonConfig::parse(&same_operator).unwrap_err().to_string();
+        assert!(
+            err.contains("share one operator") && err.contains("allow_single_source"),
+            "{err}"
+        );
+
+        let waived = format!(
+            "profile = \"mainnet\"\n{}",
+            base_mainnet.replace("[btc]\n", "[btc]\nallow_single_source = true\n")
+        );
+        let (parsed, log) = parse_logged(&waived);
+        assert!(parsed.is_ok(), "{:?}", parsed.err());
+        assert!(log.contains("allow_single_source"), "{log}");
+
+        let ok = format!(
+            "profile = \"mainnet\"\n{}",
+            base_mainnet.replace("[btc]\n", "[btc]\nquorum_reads = true\n")
+        );
+        let (parsed, log) = parse_logged(&ok);
+        assert!(parsed.is_ok(), "{:?}", parsed.err());
+        assert!(!log.contains("allow_single_source"), "{log}");
     }
 }

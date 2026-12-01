@@ -38,6 +38,18 @@ fn which(bin: &str) -> bool {
 /// Deployment bytecode of `name` (e.g. `"Erc20Htlc"` or `"MockErc20"`), running
 /// `forge build` in `contracts/htlc` first.
 pub fn bytecode(name: &str) -> Result<Vec<u8>> {
+    artifact_bytecode(name, "bytecode")
+}
+
+/// Deployed runtime bytecode (`deployedBytecode.object`) of `name`, running `forge build`
+/// in `contracts/htlc` first.
+pub fn deployed_bytecode(name: &str) -> Result<Vec<u8>> {
+    artifact_bytecode(name, "deployedBytecode")
+}
+
+fn artifact_bytecode(name: &str, field: &str) -> Result<Vec<u8>> {
+    static FORGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = FORGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = contracts_dir();
     let status = Command::new("forge")
         .arg("build")
@@ -55,9 +67,9 @@ pub fn bytecode(name: &str) -> Result<Vec<u8>> {
         .map_err(|e| SwapError::Other(format!("read {}: {e}", path.display())))?;
     let json: serde_json::Value = serde_json::from_str(&body)
         .map_err(|e| SwapError::Other(format!("parse {}: {e}", path.display())))?;
-    let hex_str = json["bytecode"]["object"]
+    let hex_str = json[field]["object"]
         .as_str()
-        .ok_or_else(|| SwapError::Other(format!("{} lacks bytecode.object", path.display())))?
+        .ok_or_else(|| SwapError::Other(format!("{} lacks {field}.object", path.display())))?
         .trim_start_matches("0x");
     hex::decode(hex_str).map_err(|e| SwapError::Other(format!("bad bytecode hex: {e}")))
 }

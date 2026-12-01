@@ -250,6 +250,45 @@ impl UsdcBackend {
         Ok(primary)
     }
 
+    /// Verify via `eth_getCode` that `self.client.htlc_address()` holds deployed
+    /// `Erc20Htlc` runtime bytecode (allowing Swarm/IPFS metadata digest variance
+    /// only). If a quorum RPC node is configured, both nodes must agree byte-for-byte
+    /// (failing closed on mismatch or quorum error).
+    pub async fn verify_htlc_runtime_code(&self) -> Result<()> {
+        let htlc = self.client.htlc_address();
+        let primary = self
+            .client
+            .provider()
+            .get_code_at(htlc)
+            .await
+            .map_err(|e| SwapError::Transient(format!("eth_getCode: {e}")))?;
+        if primary.is_empty() {
+            return Err(SwapError::Other(format!(
+                "new USDC fundings are held: HTLC address {htlc} has no deployed bytecode"
+            )));
+        }
+        if !crate::matches_erc20_htlc_runtime(primary.as_ref()) {
+            return Err(SwapError::Other(format!(
+                "new USDC fundings are held: HTLC contract at {htlc} does not match expected Erc20Htlc runtime bytecode ({} bytes)",
+                primary.len()
+            )));
+        }
+        if let Some(q) = &self.quorum {
+            let second = q
+                .get_code_at(htlc)
+                .await
+                .map_err(|e| SwapError::Held(format!("quorum eth_getCode failed: {e}")))?;
+            if second.as_ref() != primary.as_ref() {
+                return Err(SwapError::Other(format!(
+                    "new USDC fundings are held: quorum RPC disagrees on HTLC runtime bytecode at {htlc} ({} vs {} bytes)",
+                    primary.len(),
+                    second.len()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// `Ok` when a new funding may start; checked before anything is signed or sent.
     async fn ensure_funding_allowed(&self) -> Result<()> {
         match &self.funding_gate {
@@ -258,8 +297,17 @@ impl UsdcBackend {
                 "new USDC fundings are held: {why}"
             ))),
             FundingGate::Chain(want) => {
+                if let Some(network) = crate::UsdcNetwork::from_chain_id(*want) {
+                    divi_swap::config::check_advisory_hold(&[(
+                        Chain::Usdc,
+                        network.as_str(),
+                        None,
+                    )])
+                    .map_err(SwapError::InvalidParams)?;
+                }
                 let got = self.authenticated_chain_id().await?;
                 if got == *want {
+                    self.verify_htlc_runtime_code().await?;
                     Ok(())
                 } else {
                     Err(SwapError::Other(format!(
@@ -1174,6 +1222,12 @@ mod tests {
                     "eth_getBalance" => json!(format!("0x{eth_wei:x}")),
                     "eth_call" => json!(format!("0x{usdc_units:064x}")),
                     "eth_chainId" => json!("0x7a69"),
+                    "eth_getCode" => {
+                        json!(format!(
+                            "0x{}",
+                            hex::encode(crate::erc20_htlc_runtime_bytecode())
+                        ))
+                    }
                     other => {
                         return wiremock::ResponseTemplate::new(200).set_body_json(json!({
                             "jsonrpc": "2.0", "id": body["id"],
@@ -2063,5 +2117,150 @@ mod tests {
             POINT_01_ETH,
             TEN_USDC,
         ));
+    }
+
+    async fn evm_code_node(chain_id_hex: &str, code_hex: String) -> wiremock::MockServer {
+        use serde_json::{json, Value};
+        let chain_id_hex = chain_id_hex.to_string();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(move |req: &wiremock::Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                let result = match body["method"].as_str().unwrap_or("") {
+                    "eth_chainId" => json!(chain_id_hex),
+                    "eth_getCode" => json!(code_hex),
+                    "eth_getTransactionCount" => json!("0x5"),
+                    "eth_estimateGas" => json!("0x30d40"),
+                    "eth_feeHistory" => json!({
+                        "oldestBlock": "0x1",
+                        "baseFeePerGas": ["0x3b9aca00", "0x3b9aca00"],
+                        "gasUsedRatio": [0.5],
+                        "reward": [["0x3b9aca00"]],
+                    }),
+                    "eth_maxPriorityFeePerGas" => json!("0x3b9aca00"),
+                    other => {
+                        return wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                            "jsonrpc": "2.0", "id": body["id"],
+                            "error": {"code": -32601, "message": format!("unmocked {other}")},
+                        }))
+                    }
+                };
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(json!({"jsonrpc": "2.0", "id": body["id"], "result": result}))
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn n_x6_funding_gate_rejects_eoa_and_tampered_bytecode_and_quorum_mismatch() {
+        let valid = crate::erc20_htlc_runtime_bytecode();
+        let valid_hex = format!("0x{}", hex::encode(&valid));
+
+        // 1. Empty code (EOA) is rejected.
+        let eoa = evm_code_node("0xaa36a7", "0x".into()).await;
+        let err = balance_backend(&eoa, 0)
+            .with_funding_chain_id(11_155_111)
+            .ensure_funding_allowed()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no deployed bytecode"), "{err}");
+
+        // 2. Tampered executable byte is rejected.
+        let mut bad_exec = valid.clone();
+        bad_exec[10] ^= 0xff;
+        let bad_node = evm_code_node("0xaa36a7", format!("0x{}", hex::encode(&bad_exec))).await;
+        let err = balance_backend(&bad_node, 0)
+            .with_funding_chain_id(11_155_111)
+            .ensure_funding_allowed()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("does not match expected Erc20Htlc runtime"),
+            "{err}"
+        );
+
+        // 3. Corrupted solc trailer is rejected.
+        let mut bad_trailer = valid.clone();
+        *bad_trailer.last_mut().unwrap() ^= 0x01;
+        let trailer_node =
+            evm_code_node("0xaa36a7", format!("0x{}", hex::encode(&bad_trailer))).await;
+        assert!(balance_backend(&trailer_node, 0)
+            .with_funding_chain_id(11_155_111)
+            .ensure_funding_allowed()
+            .await
+            .is_err());
+
+        // 4. Alternate 32-byte IPFS metadata hash [3429..3461] is accepted cleanly.
+        let mut alt_ipfs = valid.clone();
+        alt_ipfs[3430] ^= 0x5a;
+        let alt_node = evm_code_node("0xaa36a7", format!("0x{}", hex::encode(&alt_ipfs))).await;
+        let ok = balance_backend(&alt_node, 0).with_funding_chain_id(11_155_111);
+        ok.ensure_funding_allowed()
+            .await
+            .expect("alternate IPFS metadata accepted");
+        assert!(ok.usdc_admission().await.is_ok());
+
+        // 5. Quorum mismatch (primary authentic, second tampered) rejects.
+        let primary = evm_code_node("0xaa36a7", valid_hex.clone()).await;
+        let second_bad = evm_code_node("0xaa36a7", "0x".into()).await;
+        let err = balance_backend(&primary, 0)
+            .with_quorum_rpc(&second_bad.uri())
+            .unwrap()
+            .with_funding_chain_id(11_155_111)
+            .ensure_funding_allowed()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("quorum RPC disagrees"), "{err}");
+
+        let quorum_match = balance_backend(&primary, 0)
+            .with_quorum_rpc(&primary.uri())
+            .unwrap()
+            .with_funding_chain_id(11_155_111);
+        quorum_match
+            .ensure_funding_allowed()
+            .await
+            .expect("matching quorum passes");
+    }
+
+    #[tokio::test]
+    async fn n_x6_j2_hold_wins_before_rpc_and_claim_refund_stay_ungated() {
+        let eoa = evm_code_node("0x1", "0x".into()).await;
+        let closed = balance_backend(&eoa, 0).with_funding_closed("J2 hold");
+        let err = closed
+            .ensure_funding_allowed()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("J2 hold"), "{err}");
+        assert!(
+            eoa.received_requests().await.unwrap().is_empty(),
+            "J2 closed gate must win before any RPC"
+        );
+
+        let mainnet_gate = balance_backend(&eoa, 0).with_funding_chain_id(1);
+        assert!(mainnet_gate.usdc_admission().await.is_err());
+        assert!(
+            eoa.received_requests().await.unwrap().is_empty(),
+            "J2 mainnet hold must win before any RPC"
+        );
+
+        // Recovery claim/refund signing works even when funding gate is Closed and does NOT invoke eth_getCode.
+        let nonce_only = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(NonceNode::default())
+            .mount(&nonce_only)
+            .await;
+        let held_backend = balance_backend(&nonce_only, 0).with_funding_closed("J2 hold");
+        held_backend
+            .sign_htlc_call(&IErc20Htlc::refundCall {
+                id: B256::repeat_byte(9),
+            })
+            .await
+            .expect("refund signing stays ungated under FundingGate::Closed");
     }
 }

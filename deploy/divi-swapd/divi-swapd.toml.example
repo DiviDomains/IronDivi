@@ -31,7 +31,10 @@ network = "signet"         # or "testnet"; "mainnet" needs allow_mainnet = true 
 # allow_mainnet = false     # default; mainnet moves real money — off until a reviewed mainnet cutover
 esplora_url = "https://mempool.space/signet/api"
 fallback_esplora_url = "https://blockstream.info/signet/api"
-# quorum_reads = false      # default; true: spend/HTLC/confirmation reads must agree on both URLs (README)
+# quorum_reads = true       # optional on testnets; required on mainnet (profile = "mainnet") with two
+#                           # independent-operator Esplora endpoints unless allow_single_source = true
+# allow_single_source = false  # default; true lets mainnet start with quorum_reads = false or
+#                              # single-operator Esplora endpoints and logs a warning at start
 # expiry_start = "tip"   # default; "mtp" waits for median time past before counting a dropped lock (~5 more blocks per release)
 key = "credential:maker-btc"
 

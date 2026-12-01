@@ -24,7 +24,7 @@ mod quorum;
 pub mod client;
 
 pub use alloy::signers::local::PrivateKeySigner;
-pub use artifact::{bytecode, foundry_available};
+pub use artifact::{bytecode, deployed_bytecode, foundry_available};
 pub use backend::{
     amount_to_usdc_units, usdc_offer_is_fundable, usdc_units_to_amount, UsdcBackend,
 };
@@ -32,7 +32,10 @@ pub use client::{
     connect_provider, deploy_contract, deploy_contract_with_tx, swap_id, EvmHtlcClient, SwapState,
 };
 pub use contract::{IErc20, IErc20Htlc, IMockErc20};
-pub use embedded_bytecode::{erc20_htlc_bytecode, ERC20_HTLC_BYTECODE_HEX};
+pub use embedded_bytecode::{
+    erc20_htlc_bytecode, erc20_htlc_runtime_bytecode, matches_erc20_htlc_runtime,
+    ERC20_HTLC_BYTECODE_HEX, ERC20_HTLC_RUNTIME_OFFSET,
+};
 pub use network::UsdcNetwork;
 
 /// Circle test USDC — Ethereum Sepolia.

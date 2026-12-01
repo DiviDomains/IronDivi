@@ -40,7 +40,9 @@ divi-primitives = { workspace = true }
 divi-wallet = { workspace = true }
 proptest = { workspace = true }
 secp256k1 = { workspace = true }
+swap-chain-btc.workspace = true
 swap-chain-divi.workspace = true
 swap-chain-evm.workspace = true
+swap-chain-ltc.workspace = true
 swap-chain-zec.workspace = true
 tempfile = { workspace = true }

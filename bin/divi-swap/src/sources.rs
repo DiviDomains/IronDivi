@@ -123,3 +123,66 @@ pub fn check_xmr_divi(
          lying or broken endpoint is trusted for DIVI lock, confirmation and spend reads"
     )))
 }
+
+/// BTC mainnet read-policy check (`N-X4`): on `profile = "mainnet"`, require
+/// `--btc-quorum-reads` across at least two independent Esplora operators
+/// unless `--allow-single-source` explicitly waives it (emitting a startup warning).
+pub fn check_btc(
+    mainnet: bool,
+    allow_single_source: bool,
+    quorum_reads: bool,
+    endpoints: &[String],
+) -> Result<Option<String>, String> {
+    if !mainnet {
+        return Ok(None);
+    }
+    if quorum_reads && divi_swap::operator::has_second_operator(endpoints) {
+        return Ok(None);
+    }
+    if !allow_single_source {
+        if !quorum_reads {
+            return Err(
+                "BTC mainnet swaps require --btc-quorum-reads across two independent Esplora \
+                 operators (pass --allow-single-source to run on one source deliberately)"
+                    .into(),
+            );
+        }
+        return Err(
+            "BTC mainnet Esplora endpoints share one operator: --btc-quorum-reads requires two \
+             independent operators (pass --allow-single-source to trust one operator deliberately)"
+                .into(),
+        );
+    }
+    Ok(Some(format!(
+        "BTC: mainnet taker runs without an independent Esplora quorum (--allow-single-source, \
+         quorum_reads={quorum_reads}); one Esplora source is trusted for spend and confirmation reads"
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_btc_enforces_mainnet_quorum_reads_and_independent_operators() {
+        let two_ops = vec![
+            "https://mempool.space/api".into(),
+            "https://blockstream.info/api".into(),
+        ];
+        let one_op = vec![
+            "https://a.mempool.space/api".into(),
+            "https://b.mempool.space/api".into(),
+        ];
+        assert!(check_btc(false, false, false, &two_ops).unwrap().is_none());
+        assert!(check_btc(true, false, true, &two_ops).unwrap().is_none());
+        let err = check_btc(true, false, false, &two_ops).unwrap_err();
+        assert!(err.contains("--btc-quorum-reads"), "{err}");
+        let err = check_btc(true, false, true, &one_op).unwrap_err();
+        assert!(err.contains("share one operator"), "{err}");
+        let warn = check_btc(true, true, false, &two_ops).unwrap().unwrap();
+        assert!(
+            warn.starts_with("BTC:") && warn.contains("--allow-single-source"),
+            "{warn}"
+        );
+    }
+}

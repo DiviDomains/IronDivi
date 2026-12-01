@@ -743,6 +743,20 @@ fn divi_rpc_url(cli: &Cli, network: divi_wallet::address::Network) -> String {
 fn taker_source_warnings(cli: &Cli) -> Result<Vec<String>> {
     let mainnet = cli.profile == divi_swap::Profile::Mainnet;
     let mut out = Vec::new();
+    if cli.counter_chain == Chain::Btc {
+        let eps = swap_chain_btc::esplora_endpoints(&cli.btc_network)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if let Some(w) = divi_swap_cli::sources::check_btc(
+            mainnet,
+            cli.allow_single_source,
+            cli.btc_quorum_reads,
+            &eps,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        {
+            out.push(w);
+        }
+    }
     if cli.counter_chain == Chain::Zec {
         if let Ok(primaries) = swap_chain_zec::lightwalletd_endpoints(&cli.zec_network) {
             if let Ok(Some(w)) = divi_swap_cli::sources::check_zec(
@@ -2815,6 +2829,11 @@ mod tests {
                     (Some("eth_chainId"), Some(id)) => {
                         serde_json::json!({"result": format!("{id:#x}")})
                     }
+                    (Some("eth_getCode"), _) => {
+                        serde_json::json!({
+                            "result": format!("0x{}", hex::encode(swap_chain_evm::erc20_htlc_runtime_bytecode()))
+                        })
+                    }
                     (Some("eth_getBlockByNumber"), _) => serde_json::json!({"result": block}),
                     _ => serde_json::json!({"error": {"code": -32601, "message": "unmocked"}}),
                 };
@@ -3107,7 +3126,7 @@ mod tests {
                 let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
                 assert!(matches!(
                     body["method"].as_str(),
-                    Some("eth_chainId" | "eth_getBlockByNumber")
+                    Some("eth_chainId" | "eth_getCode" | "eth_getBlockByNumber")
                 ));
             }
         }
@@ -4419,6 +4438,9 @@ mod tests {
             "--zec-network",
             "mainnet",
         ];
+        if counter == "btc" {
+            argv.push("--btc-quorum-reads");
+        }
         argv.extend_from_slice(extra);
         cli(&argv)
     }
@@ -4642,5 +4664,49 @@ mod tests {
         assert!(taker_source_warnings(&cli(&["--counter-chain", "xmr"]))
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn mainnet_btc_taker_requires_quorum_reads_unless_allow_single_source() {
+        let bare = cli(&[
+            "--profile",
+            "mainnet",
+            "--allow-mainnet",
+            "--divi-network",
+            "mainnet",
+            "--counter-chain",
+            "btc",
+            "--btc-network",
+            "mainnet",
+            "--divi-fallback-rpc-url",
+            "http://127.0.0.1:51473",
+        ]);
+        let e = start_error(&bare);
+        assert!(
+            e.contains("--btc-quorum-reads") && e.contains("--allow-single-source"),
+            "{e}"
+        );
+
+        let waived = cli(&[
+            "--profile",
+            "mainnet",
+            "--allow-mainnet",
+            "--divi-network",
+            "mainnet",
+            "--counter-chain",
+            "btc",
+            "--btc-network",
+            "mainnet",
+            "--divi-fallback-rpc-url",
+            "http://127.0.0.1:51473",
+            "--allow-single-source",
+        ]);
+        assert!(start_error(&waived).contains("--divi-key"));
+        let w = taker_source_warnings(&waived).unwrap();
+        assert!(
+            w.iter()
+                .any(|msg| msg.starts_with("BTC:") && msg.contains("--allow-single-source")),
+            "{w:?}"
+        );
     }
 }
