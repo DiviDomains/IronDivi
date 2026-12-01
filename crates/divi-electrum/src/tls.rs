@@ -49,6 +49,7 @@ use rustls::crypto::{
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{CipherSuite, ClientConfig, Error as TlsError, NamedGroup, PeerMisbehaved};
 use rustls::{ProtocolVersion, ServerConfig};
+use zeroize::{Zeroize, Zeroizing};
 
 /// IETF `draft-ietf-tls-ecdhe-mlkem` sizes for `X25519MLKEM768` (`0x11ec`).
 pub const X25519_LEN: usize = 32;
@@ -217,7 +218,11 @@ impl SupportedKxGroup for HybridX25519MlKem768 {
         let mut seed_z = [0u8; 32];
         fill_random(&mut seed_d)?;
         fill_random(&mut seed_z)?;
-        let (ek, dk) = mlkem768::keygen_derand(&seed_d, &seed_z);
+        let (ek, mut dk) = mlkem768::keygen_derand(&seed_d, &seed_z);
+        seed_d.zeroize();
+        seed_z.zeroize();
+        let boxed_dk = Box::new(Zeroizing::new(dk));
+        dk.zeroize();
 
         let mut combined_pub_key = Vec::with_capacity(X25519MLKEM768_CLIENT_SHARE_LEN);
         combined_pub_key.extend_from_slice(&ek);
@@ -225,7 +230,7 @@ impl SupportedKxGroup for HybridX25519MlKem768 {
 
         Ok(Box::new(ActiveHybridX25519MlKem768 {
             classical,
-            dk: Box::new(dk),
+            dk: boxed_dk,
             combined_pub_key,
         }))
     }
@@ -238,8 +243,17 @@ impl SupportedKxGroup for HybridX25519MlKem768 {
 
         let mut seed_m = [0u8; 32];
         fill_random(&mut seed_m)?;
-        let (pq_ciphertext, pq_secret) =
-            mlkem768::encaps_derand(pq_client_share, &seed_m).ok_or(INVALID_KEY_SHARE)?;
+        let (pq_ciphertext, mut pq_secret) = match mlkem768::encaps_derand(pq_client_share, &seed_m)
+        {
+            Some(res) => {
+                seed_m.zeroize();
+                res
+            }
+            None => {
+                seed_m.zeroize();
+                return Err(INVALID_KEY_SHARE);
+            }
+        };
         let cl =
             rustls::crypto::ring::kx_group::X25519.start_and_complete(classical_client_share)?;
 
@@ -250,11 +264,14 @@ impl SupportedKxGroup for HybridX25519MlKem768 {
         let mut combined_secret = Vec::with_capacity(X25519MLKEM768_COMBINED_SECRET_LEN);
         combined_secret.extend_from_slice(&pq_secret);
         combined_secret.extend_from_slice(cl.secret.secret_bytes());
+        pq_secret.zeroize();
+        let secret = SharedSecret::from(combined_secret.as_slice());
+        combined_secret.zeroize();
 
         Ok(CompletedKeyExchange {
             group: NamedGroup::X25519MLKEM768,
             pub_key: combined_pub_key,
-            secret: SharedSecret::from(combined_secret),
+            secret,
         })
     }
 
@@ -277,7 +294,7 @@ impl SupportedKxGroup for HybridX25519MlKem768 {
 
 struct ActiveHybridX25519MlKem768 {
     classical: Box<dyn ActiveKeyExchange>,
-    dk: Box<[u8; MLKEM768_DECAP_LEN]>,
+    dk: Box<Zeroizing<[u8; MLKEM768_DECAP_LEN]>>,
     combined_pub_key: Vec<u8>,
 }
 
@@ -290,13 +307,17 @@ impl ActiveKeyExchange for ActiveHybridX25519MlKem768 {
             peer_pub_key.split_at(MLKEM768_CIPHERTEXT_LEN);
 
         let cl_secret = self.classical.complete(classical_server_share)?;
-        let pq_secret = mlkem768::decaps(&self.dk[..], pq_server_share).ok_or(INVALID_KEY_SHARE)?;
+        let mut pq_secret =
+            mlkem768::decaps(&self.dk[..], pq_server_share).ok_or(INVALID_KEY_SHARE)?;
 
         let mut combined_secret = Vec::with_capacity(X25519MLKEM768_COMBINED_SECRET_LEN);
         combined_secret.extend_from_slice(&pq_secret);
         combined_secret.extend_from_slice(cl_secret.secret_bytes());
+        pq_secret.zeroize();
+        let secret = SharedSecret::from(combined_secret.as_slice());
+        combined_secret.zeroize();
 
-        Ok(SharedSecret::from(combined_secret))
+        Ok(secret)
     }
 
     fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
@@ -332,11 +353,14 @@ fn fill_random(buf: &mut [u8]) -> Result<(), TlsError> {
 
 /// Pure-Rust NIST FIPS 203 `ML-KEM-768` ($k=3, n=256, q=3329, \eta_1=2, \eta_2=2, d_u=10, d_v=4$).
 pub mod mlkem768 {
+    use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
+    use zeroize::{Zeroize, ZeroizeOnDrop};
+
     use super::{
         MLKEM768_CIPHERTEXT_LEN, MLKEM768_DECAP_LEN, MLKEM768_ENCAP_LEN, MLKEM768_SECRET_LEN,
     };
 
-    const Q: u16 = 3329;
+    pub(super) const Q: u16 = 3329;
     const K: usize = 3;
     const N: usize = 256;
 
@@ -376,10 +400,26 @@ pub mod mlkem768 {
 
     type Poly = [u16; N];
 
+    /// Branchless conditional subtraction of `Q` for values `0 <= x < 2 * Q`.
+    #[inline]
+    pub(super) fn csubq(x: u32) -> u32 {
+        let diff = x.wrapping_sub(Q as u32);
+        let mask = 0u32.wrapping_sub(diff >> 31);
+        diff.wrapping_add((Q as u32) & mask)
+    }
+
+    /// Constant-time Barrett reduction modulo `Q = 3329` for `0 <= x <= 25_000_000`
+    /// (`floor(2^26 / 3329) = 20_158`).
+    #[inline]
+    pub(super) fn barrett_reduce(x: u32) -> u16 {
+        let t = (((x as u64) * 20_158) >> 26) as u32;
+        csubq(x.wrapping_sub(t * (Q as u32))) as u16
+    }
+
     fn poly_add(a: &Poly, b: &Poly) -> Poly {
         let mut out = [0u16; N];
         for i in 0..N {
-            out[i] = (a[i] + b[i]) % Q;
+            out[i] = csubq((a[i] as u32) + (b[i] as u32)) as u16;
         }
         out
     }
@@ -387,7 +427,7 @@ pub mod mlkem768 {
     fn poly_sub(a: &Poly, b: &Poly) -> Poly {
         let mut out = [0u16; N];
         for i in 0..N {
-            out[i] = (a[i] + Q - b[i]) % Q;
+            out[i] = csubq((a[i] as u32) + (Q as u32) - (b[i] as u32)) as u16;
         }
         out
     }
@@ -401,9 +441,9 @@ pub mod mlkem768 {
                 let zeta = ZETAS[k] as u32;
                 k += 1;
                 for j in start..(start + len) {
-                    let t = ((zeta * (f[j + len] as u32)) % (Q as u32)) as u16;
-                    f[j + len] = (f[j] + Q - t) % Q;
-                    f[j] = (f[j] + t) % Q;
+                    let t = barrett_reduce(zeta * (f[j + len] as u32));
+                    f[j + len] = csubq((f[j] as u32) + (Q as u32) - (t as u32)) as u16;
+                    f[j] = csubq((f[j] as u32) + (t as u32)) as u16;
                 }
                 start += 2 * len;
             }
@@ -421,9 +461,9 @@ pub mod mlkem768 {
                 k = k.wrapping_sub(1);
                 for j in start..(start + len) {
                     let t = f[j];
-                    f[j] = (t + f[j + len]) % Q;
-                    let diff = (f[j + len] + Q - t) % Q;
-                    f[j + len] = ((zeta * (diff as u32)) % (Q as u32)) as u16;
+                    f[j] = csubq((t as u32) + (f[j + len] as u32)) as u16;
+                    let diff = csubq((f[j + len] as u32) + (Q as u32) - (t as u32));
+                    f[j + len] = barrett_reduce(zeta * diff);
                 }
                 start += 2 * len;
             }
@@ -431,7 +471,7 @@ pub mod mlkem768 {
         }
         // 128^-1 mod 3329 = 3303
         for coeff in f.iter_mut() {
-            *coeff = (((*coeff as u32) * 3303) % (Q as u32)) as u16;
+            *coeff = barrett_reduce((*coeff as u32) * 3303);
         }
     }
 
@@ -448,11 +488,11 @@ pub mod mlkem768 {
             let a1 = f[2 * i + 1] as u32;
             let b0 = g[2 * i] as u32;
             let b1 = g[2 * i + 1] as u32;
-            let c0 = ((a0 * b0) % (Q as u32) + (((a1 * b1) % (Q as u32)) * gamma) % (Q as u32))
-                % (Q as u32);
-            let c1 = ((a0 * b1) % (Q as u32) + (a1 * b0) % (Q as u32)) % (Q as u32);
-            h[2 * i] = c0 as u16;
-            h[2 * i + 1] = c1 as u16;
+            let p = barrett_reduce(a1 * b1) as u32;
+            let c0 = barrett_reduce(a0 * b0 + p * gamma);
+            let c1 = barrett_reduce(a0 * b1 + a1 * b0);
+            h[2 * i] = c0;
+            h[2 * i + 1] = c1;
         }
         h
     }
@@ -497,9 +537,10 @@ pub mod mlkem768 {
                 let nibble = (t >> (4 * j)) & 0x0f;
                 let a = (nibble & 1) + ((nibble >> 1) & 1);
                 let b = ((nibble >> 2) & 1) + ((nibble >> 3) & 1);
-                f[4 * i + j] = (a + Q - b) % Q;
+                f[4 * i + j] = csubq((a as u32) + (Q as u32) - (b as u32)) as u16;
             }
         }
+        prf.zeroize();
         f
     }
 
@@ -533,9 +574,26 @@ pub mod mlkem768 {
         Some(f)
     }
 
-    fn compress(x: u16, d: u32) -> u16 {
-        let num = ((x as u64) << d) + ((Q as u64) / 2);
-        ((num / (Q as u64)) & ((1u64 << d) - 1)) as u16
+    fn byte_decode_12_unchecked(bytes: &[u8]) -> Poly {
+        let mut f = [0u16; N];
+        for i in 0..128 {
+            let b0 = bytes[3 * i] as u16;
+            let b1 = bytes[3 * i + 1] as u16;
+            let b2 = bytes[3 * i + 2] as u16;
+            let a = b0 | ((b1 & 0x0f) << 8);
+            let b = (b1 >> 4) | (b2 << 4);
+            f[2 * i] = csubq(a as u32) as u16;
+            f[2 * i + 1] = csubq(b as u32) as u16;
+        }
+        f
+    }
+
+    /// Constant-time FIPS 203 `Compress_d` (`d in [1, 4, 10]`), using fixed-point
+    /// reciprocal multiplication by `ceil(2^36 / 3329) = 20_642_679`.
+    #[inline]
+    pub(super) fn compress(x: u16, d: u32) -> u16 {
+        let num = ((x as u64) << d) + ((Q as u64) >> 1);
+        (((num * 20_642_679) >> 36) & ((1u64 << d) - 1)) as u16
     }
 
     fn decompress(y: u16, d: u32) -> u16 {
@@ -619,13 +677,40 @@ pub mod mlkem768 {
         m
     }
 
-    fn sha3_256(data: &[u8]) -> [u8; 32] {
+    /// NIST FIPS 202 `SHA3-256`.
+    pub fn sha3_256(data: &[u8]) -> [u8; 32] {
         let mut sponge = KeccakSponge::new(136);
         sponge.absorb(data);
         sponge.finalize(0x06);
         let mut out = [0u8; 32];
         sponge.squeeze(&mut out);
         out
+    }
+
+    /// NIST FIPS 202 `SHA3-512`.
+    pub fn sha3_512(data: &[u8]) -> [u8; 64] {
+        let mut sponge = KeccakSponge::new(72);
+        sponge.absorb(data);
+        sponge.finalize(0x06);
+        let mut out = [0u8; 64];
+        sponge.squeeze(&mut out);
+        out
+    }
+
+    /// NIST FIPS 202 `SHAKE128` extendable-output function.
+    pub fn shake128(data: &[u8], out: &mut [u8]) {
+        let mut sponge = KeccakSponge::new(168);
+        sponge.absorb(data);
+        sponge.finalize(0x1f);
+        sponge.squeeze(out);
+    }
+
+    /// NIST FIPS 202 `SHAKE256` extendable-output function.
+    pub fn shake256(data: &[u8], out: &mut [u8]) {
+        let mut sponge = KeccakSponge::new(136);
+        sponge.absorb(data);
+        sponge.finalize(0x1f);
+        sponge.squeeze(out);
     }
 
     fn sha3_512_pair(a: &[u8], b: &[u8]) -> ([u8; 32], [u8; 32]) {
@@ -639,6 +724,7 @@ pub mod mlkem768 {
         let mut right = [0u8; 32];
         left.copy_from_slice(&buf[..32]);
         right.copy_from_slice(&buf[32..]);
+        buf.zeroize();
         (left, right)
     }
 
@@ -652,12 +738,40 @@ pub mod mlkem768 {
         out
     }
 
+    /// Constant-time FIPS 203 §7.3 decapsulation key validation: verifies length
+    /// (`2400` bytes), `H(ek_pke) == h`, and that every 12-bit coefficient in `dk_pke`
+    /// and `ek_pke` is canonical (`< Q`).
+    pub fn validate_decaps_key(dk: &[u8]) -> bool {
+        if dk.len() != MLKEM768_DECAP_LEN {
+            return false;
+        }
+        let dk_pke = &dk[..1152];
+        let ek_pke = &dk[1152..2336];
+        let h = &dk[2336..2368];
+        let mut ok = sha3_256(ek_pke).ct_eq(h);
+        for poly_bytes in dk_pke
+            .as_chunks::<384>()
+            .0
+            .iter()
+            .chain(ek_pke.as_chunks::<384>().0.iter())
+        {
+            for chunk in poly_bytes.as_chunks::<3>().0 {
+                let a = (chunk[0] as u16) | (((chunk[1] & 0x0f) as u16) << 8);
+                let b = ((chunk[1] >> 4) as u16) | ((chunk[2] as u16) << 4);
+                let a_ok = Choice::from(((a.wrapping_sub(Q) >> 15) & 1) as u8);
+                let b_ok = Choice::from(((b.wrapping_sub(Q) >> 15) & 1) as u8);
+                ok &= a_ok & b_ok;
+            }
+        }
+        bool::from(ok)
+    }
+
     /// Deterministic `ML-KEM-768.KeyGen_internal(d, z)` (FIPS 203 Algorithm 16).
     pub fn keygen_derand(
         d: &[u8; 32],
         z: &[u8; 32],
     ) -> ([u8; MLKEM768_ENCAP_LEN], [u8; MLKEM768_DECAP_LEN]) {
-        let (rho, sigma) = sha3_512_pair(d, &[K as u8]);
+        let (rho, mut sigma) = sha3_512_pair(d, &[K as u8]);
 
         let mut a_hat = [[[0u16; N]; K]; K];
         for (i, row) in a_hat.iter_mut().enumerate() {
@@ -702,6 +816,10 @@ pub mod mlkem768 {
         dk[2336..2368].copy_from_slice(&h_ek);
         dk[2368..2400].copy_from_slice(z);
 
+        sigma.zeroize();
+        s_hat.zeroize();
+        e_hat.zeroize();
+
         (ek, dk)
     }
 
@@ -727,7 +845,7 @@ pub mod mlkem768 {
             ntt(&mut r_hat[i]);
             e1[i] = sample_cbd2(r, (K + i) as u8);
         }
-        let e2 = sample_cbd2(r, (2 * K) as u8);
+        let mut e2 = sample_cbd2(r, (2 * K) as u8);
 
         let mut u = [[0u16; N]; K];
         for i in 0..K {
@@ -740,16 +858,18 @@ pub mod mlkem768 {
             }
             inv_ntt(&mut acc);
             u[i] = poly_add(&acc, &e1[i]);
+            acc.zeroize();
         }
 
         let mut v_ntt = [0u16; N];
         for i in 0..K {
-            let prod = multiply_ntts(&t_hat[i], &r_hat[i]);
+            let mut prod = multiply_ntts(&t_hat[i], &r_hat[i]);
             v_ntt = poly_add(&v_ntt, &prod);
+            prod.zeroize();
         }
         inv_ntt(&mut v_ntt);
-        let mu = decode_msg(m);
-        let v = poly_add(&poly_add(&v_ntt, &e2), &mu);
+        let mut mu = decode_msg(m);
+        let mut v = poly_add(&poly_add(&v_ntt, &e2), &mu);
 
         let mut ct = [0u8; MLKEM768_CIPHERTEXT_LEN];
         for i in 0..K {
@@ -759,32 +879,47 @@ pub mod mlkem768 {
         let v_slice: &mut [u8; 128] = (&mut ct[960..1088]).try_into().unwrap();
         encode_poly_d4(&v, v_slice);
 
+        t_hat.zeroize();
+        rho.zeroize();
+        r_hat.zeroize();
+        e1.zeroize();
+        e2.zeroize();
+        u.zeroize();
+        v_ntt.zeroize();
+        mu.zeroize();
+        v.zeroize();
+
         Some(ct)
     }
 
-    fn kpke_decrypt(dk_pke: &[u8], ct: &[u8]) -> Option<[u8; 32]> {
-        if dk_pke.len() != 1152 || ct.len() != MLKEM768_CIPHERTEXT_LEN {
-            return None;
-        }
+    fn kpke_decrypt(dk_pke: &[u8], ct: &[u8]) -> [u8; 32] {
         let mut s_hat = [[0u16; N]; K];
         for (i, poly) in s_hat.iter_mut().enumerate() {
-            *poly = byte_decode_12_checked(&dk_pke[384 * i..384 * (i + 1)])?;
+            *poly = byte_decode_12_unchecked(&dk_pke[384 * i..384 * (i + 1)]);
         }
         let mut u_hat = [[0u16; N]; K];
         for i in 0..K {
             u_hat[i] = decode_poly_d10(&ct[320 * i..320 * (i + 1)]);
             ntt(&mut u_hat[i]);
         }
-        let v = decode_poly_d4(&ct[960..1088]);
+        let mut v = decode_poly_d4(&ct[960..1088]);
 
         let mut s_dot_u = [0u16; N];
         for i in 0..K {
-            let prod = multiply_ntts(&s_hat[i], &u_hat[i]);
+            let mut prod = multiply_ntts(&s_hat[i], &u_hat[i]);
             s_dot_u = poly_add(&s_dot_u, &prod);
+            prod.zeroize();
         }
         inv_ntt(&mut s_dot_u);
-        let w = poly_sub(&v, &s_dot_u);
-        Some(encode_msg(&w))
+        let mut w = poly_sub(&v, &s_dot_u);
+        let msg = encode_msg(&w);
+
+        s_hat.zeroize();
+        u_hat.zeroize();
+        v.zeroize();
+        s_dot_u.zeroize();
+        w.zeroize();
+        msg
     }
 
     /// Deterministic `ML-KEM-768.Encaps_internal(ek, m)` (FIPS 203 Algorithm 17)
@@ -797,15 +932,24 @@ pub mod mlkem768 {
             return None;
         }
         let h_ek = sha3_256(ek);
-        let (k_shared, r_coins) = sha3_512_pair(m, &h_ek);
-        let ct = kpke_encrypt(ek, m, &r_coins)?;
+        let (mut k_shared, mut r_coins) = sha3_512_pair(m, &h_ek);
+        let ct = match kpke_encrypt(ek, m, &r_coins) {
+            Some(ct) => ct,
+            None => {
+                k_shared.zeroize();
+                r_coins.zeroize();
+                return None;
+            }
+        };
+        r_coins.zeroize();
         Some((ct, k_shared))
     }
 
     /// `ML-KEM-768.Decaps_internal(dk, c)` (FIPS 203 Algorithm 18) with constant-time
-    /// implicit rejection (`J(z || c)`).
+    /// §7.3 key validation, constant-time re-encryption comparison, and implicit rejection
+    /// (`J(z || c)`).
     pub fn decaps(dk: &[u8], ct: &[u8]) -> Option<[u8; MLKEM768_SECRET_LEN]> {
-        if dk.len() != MLKEM768_DECAP_LEN || ct.len() != MLKEM768_CIPHERTEXT_LEN {
+        if ct.len() != MLKEM768_CIPHERTEXT_LEN || !validate_decaps_key(dk) {
             return None;
         }
         let dk_pke = &dk[..1152];
@@ -813,21 +957,21 @@ pub mod mlkem768 {
         let h = &dk[2336..2368];
         let z = &dk[2368..2400];
 
-        let m_prime = kpke_decrypt(dk_pke, ct)?;
-        let (k_prime, r_prime) = sha3_512_pair(&m_prime, h);
-        let k_bar = shake256_32(z, ct);
+        let mut m_prime = kpke_decrypt(dk_pke, ct);
+        let (mut k_prime, mut r_prime) = sha3_512_pair(&m_prime, h);
+        let mut k_bar = shake256_32(z, ct);
         let c_prime = kpke_encrypt(ek_pke, &m_prime, &r_prime)?;
 
-        let mut diff = 0u8;
-        for (a, b) in ct.iter().zip(c_prime.iter()) {
-            diff |= a ^ b;
-        }
-        // mask is 0x00 if ct == c_prime, 0xff if ct != c_prime
-        let mask = ((diff as u16).wrapping_sub(1) >> 8) as u8 ^ 0xff;
+        let eq = ct.ct_eq(&c_prime);
         let mut out = [0u8; MLKEM768_SECRET_LEN];
         for i in 0..MLKEM768_SECRET_LEN {
-            out[i] = (k_prime[i] & !mask) | (k_bar[i] & mask);
+            out[i] = u8::conditional_select(&k_bar[i], &k_prime[i], eq);
         }
+
+        m_prime.zeroize();
+        k_prime.zeroize();
+        r_prime.zeroize();
+        k_bar.zeroize();
         Some(out)
     }
 
@@ -866,14 +1010,19 @@ pub mod mlkem768 {
         10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
     ];
 
+    const MOD5_M1: [usize; 5] = [4, 0, 1, 2, 3];
+    const MOD5_P1: [usize; 5] = [1, 2, 3, 4, 0];
+    const MOD5_P2: [usize; 5] = [2, 3, 4, 0, 1];
+
     fn keccak_f1600(st: &mut [u64; 25]) {
+        let mut bc = [0u64; 5];
+        let mut row = [0u64; 5];
         for &rc in &KECCAK_RC {
-            let mut bc = [0u64; 5];
             for i in 0..5 {
                 bc[i] = st[i] ^ st[i + 5] ^ st[i + 10] ^ st[i + 15] ^ st[i + 20];
             }
             for i in 0..5 {
-                let t = bc[(i + 4) % 5] ^ bc[(i + 1) % 5].rotate_left(1);
+                let t = bc[MOD5_M1[i]] ^ bc[MOD5_P1[i]].rotate_left(1);
                 for j in (0..25).step_by(5) {
                     st[j + i] ^= t;
                 }
@@ -886,15 +1035,18 @@ pub mod mlkem768 {
                 t = tmp;
             }
             for j in (0..25).step_by(5) {
-                let row = [st[j], st[j + 1], st[j + 2], st[j + 3], st[j + 4]];
+                row.copy_from_slice(&st[j..j + 5]);
                 for i in 0..5 {
-                    st[j + i] ^= (!row[(i + 1) % 5]) & row[(i + 2) % 5];
+                    st[j + i] ^= (!row[MOD5_P1[i]]) & row[MOD5_P2[i]];
                 }
             }
             st[0] ^= rc;
         }
+        bc.zeroize();
+        row.zeroize();
     }
 
+    #[derive(Zeroize, ZeroizeOnDrop)]
     struct KeccakSponge {
         state: [u64; 25],
         rate: usize,
@@ -912,8 +1064,8 @@ pub mod mlkem768 {
 
         fn absorb(&mut self, data: &[u8]) {
             for &b in data {
-                let word = self.pos / 8;
-                let shift = (self.pos % 8) * 8;
+                let word = self.pos >> 3;
+                let shift = (self.pos & 7) << 3;
                 self.state[word] ^= (b as u64) << shift;
                 self.pos += 1;
                 if self.pos == self.rate {
@@ -924,11 +1076,12 @@ pub mod mlkem768 {
         }
 
         fn finalize(&mut self, domain_sep: u8) {
-            let word = self.pos / 8;
-            let shift = (self.pos % 8) * 8;
+            let word = self.pos >> 3;
+            let shift = (self.pos & 7) << 3;
             self.state[word] ^= (domain_sep as u64) << shift;
-            let last_word = (self.rate - 1) / 8;
-            let last_shift = ((self.rate - 1) % 8) * 8;
+            let last_idx = self.rate - 1;
+            let last_word = last_idx >> 3;
+            let last_shift = (last_idx & 7) << 3;
             self.state[last_word] ^= 0x80u64 << last_shift;
             keccak_f1600(&mut self.state);
             self.pos = 0;
@@ -940,11 +1093,111 @@ pub mod mlkem768 {
                     keccak_f1600(&mut self.state);
                     self.pos = 0;
                 }
-                let word = self.pos / 8;
-                let shift = (self.pos % 8) * 8;
+                let word = self.pos >> 3;
+                let shift = (self.pos & 7) << 3;
                 *b = ((self.state[word] >> shift) & 0xff) as u8;
                 self.pos += 1;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod mlkem768_hardening_tests {
+    use super::mlkem768;
+
+    #[test]
+    fn barrett_reduce_matches_exact_modulus_up_to_25_million() {
+        for x in 0u32..=25_000_000 {
+            assert_eq!(
+                mlkem768::barrett_reduce(x),
+                (x % (mlkem768::Q as u32)) as u16,
+                "barrett_reduce mismatch at x={x}"
+            );
+        }
+    }
+
+    #[test]
+    fn compress_matches_exact_division_over_all_field_elements_and_widths() {
+        let q = mlkem768::Q as u64;
+        for d in [1u32, 4, 10] {
+            let mask = (1u64 << d) - 1;
+            for x in 0..mlkem768::Q {
+                let num = ((x as u64) << d) + (q >> 1);
+                let expected = ((num / q) & mask) as u16;
+                assert_eq!(
+                    mlkem768::compress(x, d),
+                    expected,
+                    "compress mismatch at x={x}, d={d}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn validate_decaps_key_rejects_malformed_lengths_hashes_and_noncanonical_coeffs() {
+        let (ek, dk) = mlkem768::keygen_derand(&[0x11; 32], &[0x22; 32]);
+        let (ct, expected_k) = mlkem768::encaps_derand(&ek, &[0x33; 32]).unwrap();
+        assert!(mlkem768::validate_decaps_key(&dk));
+        assert_eq!(mlkem768::decaps(&dk, &ct), Some(expected_k));
+
+        assert!(!mlkem768::validate_decaps_key(&dk[..2399]));
+        assert!(mlkem768::decaps(&dk[..2399], &ct).is_none());
+
+        let mut bad_hash = dk;
+        bad_hash[2336] ^= 0x01;
+        assert!(!mlkem768::validate_decaps_key(&bad_hash));
+        assert!(mlkem768::decaps(&bad_hash, &ct).is_none());
+
+        // Inject coeff = 4095 (>= Q) into dk_pke (first 12 bits).
+        let mut bad_dk_coeff = dk;
+        bad_dk_coeff[0] = 0xff;
+        bad_dk_coeff[1] |= 0x0f;
+        assert!(!mlkem768::validate_decaps_key(&bad_dk_coeff));
+        assert!(mlkem768::decaps(&bad_dk_coeff, &ct).is_none());
+
+        // Inject coeff = 4095 (>= Q) into ek_pke and update H(ek_pke) so only modulus fails.
+        let mut bad_ek_coeff = dk;
+        bad_ek_coeff[1152] = 0xff;
+        bad_ek_coeff[1153] |= 0x0f;
+        let updated_h = mlkem768::sha3_256(&bad_ek_coeff[1152..2336]);
+        bad_ek_coeff[2336..2368].copy_from_slice(&updated_h);
+        assert!(!mlkem768::validate_decaps_key(&bad_ek_coeff));
+        assert!(mlkem768::decaps(&bad_ek_coeff, &ct).is_none());
+    }
+
+    #[test]
+    fn mlkem768_module_has_zero_runtime_division_or_remainder_operators() {
+        let src = include_str!("tls.rs");
+        let start = src
+            .find("pub mod mlkem768 {")
+            .expect("mlkem768 module present");
+        let end = src[start..]
+            .find("\n#[cfg(test)]\nmod mlkem768_hardening_tests")
+            .expect("closing boundary present");
+        let body = &src[start..start + end];
+        let mut inside_const_mod_pow = false;
+        let mut brace_depth = 0isize;
+        for (idx, line) in body.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            if code.contains("const fn mod_pow(") {
+                inside_const_mod_pow = true;
+                brace_depth = 0;
+            }
+            if inside_const_mod_pow {
+                brace_depth += code.chars().filter(|&c| c == '{').count() as isize;
+                brace_depth -= code.chars().filter(|&c| c == '}').count() as isize;
+                if brace_depth <= 0 && code.contains('}') {
+                    inside_const_mod_pow = false;
+                }
+                continue;
+            }
+            assert!(
+                !code.contains('/') && !code.contains('%'),
+                "runtime division/remainder operator found in mlkem768 line {}: {}",
+                idx + 1,
+                line
+            );
         }
     }
 }
