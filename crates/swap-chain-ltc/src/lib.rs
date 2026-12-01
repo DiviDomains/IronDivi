@@ -481,7 +481,10 @@ impl LtcBackend {
             through: None,
             complete: true,
         };
-        const UNKNOWN: SpendScan = SpendScan::NotYet { through: None, complete: false };
+        const UNKNOWN: SpendScan = SpendScan::NotYet {
+            through: None,
+            complete: false,
+        };
         let prev = outpoint.txid.to_rpc_hex();
         let path = format!("/tx/{prev}/outspend/{}", outpoint.vout);
         let outspend = match self.esplora.get_opt(&path).await {
@@ -502,7 +505,7 @@ impl LtcBackend {
                 return Ok(UNKNOWN)
             }
             Some(false) => return Ok(INDEXED),
-            Some(true) => {},
+            Some(true) => {}
             None => return Ok(UNKNOWN),
         }
         let spender = outspend["txid"]

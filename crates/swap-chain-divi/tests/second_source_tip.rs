@@ -291,7 +291,10 @@ async fn scan_hidden_coin_is_held() {
     for chain in [&ca, &cb] {
         let mut c = chain.lock();
         c.blocks.entry(50).or_default().push(coinbase.clone());
-        c.txs.insert(coinbase.clone(), json!({"txid":coinbase,"vin":[{"coinbase":"01"}],"vout":[]}));
+        c.txs.insert(
+            coinbase.clone(),
+            json!({"txid":coinbase,"vin":[{"coinbase":"01"}],"vout":[]}),
+        );
     }
     let s = single(&a.uri());
     s.scan_range(50, 50).await.unwrap();

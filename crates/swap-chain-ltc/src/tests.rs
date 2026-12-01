@@ -468,7 +468,13 @@ async fn scan_chain(server: &MockServer, changed_at: Option<u64>) {
 
 #[tokio::test]
 async fn unreadable_outspend_index_is_unknown() {
-    for (status, body) in [(200, json!({})), (404, json!({})), (200, json!({"spent":false,"txid":"ab".repeat(32)})), (200,json!({"spent":false,"vin":0})), (200,json!({"spent":false,"status":{"confirmed":true}}))] {
+    for (status, body) in [
+        (200, json!({})),
+        (404, json!({})),
+        (200, json!({"spent":false,"txid":"ab".repeat(32)})),
+        (200, json!({"spent":false,"vin":0})),
+        (200, json!({"spent":false,"status":{"confirmed":true}})),
+    ] {
         let server = MockServer::start().await;
         let fund = outpoint();
         Mock::given(method("GET"))
@@ -478,8 +484,15 @@ async fn unreadable_outspend_index_is_unknown() {
             .await;
         let scan = backend(vec![server.uri()], MAKER_KEY)
             .scan_spend(&fund, 10, None)
-            .await.unwrap();
-        assert_eq!(scan, SpendScan::NotYet { through: None, complete: false });
+            .await
+            .unwrap();
+        assert_eq!(
+            scan,
+            SpendScan::NotYet {
+                through: None,
+                complete: false
+            }
+        );
     }
 }
 

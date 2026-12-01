@@ -215,7 +215,10 @@ impl UtxoCache {
         let _gate = self.gate.lock();
         // Do not discard pending work if an arbitrary writer unwinds with an
         // unknown commit outcome. Refuse mixed ownership before invoking it.
-        if changes.iter().any(|(key, _)| self.dirty.read().contains_key(key)) {
+        if changes
+            .iter()
+            .any(|(key, _)| self.dirty.read().contains_key(key))
+        {
             return Err(StorageError::ChainState(
                 "flush pending UTXO write-back entries before write-through".into(),
             ));
