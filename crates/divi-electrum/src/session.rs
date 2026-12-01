@@ -37,6 +37,40 @@ const MAX_LINE: usize = MAX_REQUEST_BYTES;
 /// Protocol version spoken
 pub const PROTOCOL_VERSION: &str = "1.4";
 
+/// Electrum JSON-RPC methods accepted by [`Session::call`].
+pub const ELECTRUM_METHODS: &[&str] = &[
+    "server.version",
+    "server.ping",
+    "server.banner",
+    "server.donation_address",
+    "server.peers.subscribe",
+    "server.features",
+    "mempool.get_fee_histogram",
+    "blockchain.headers.subscribe",
+    "blockchain.block.header",
+    "blockchain.block.headers",
+    "blockchain.scripthash.get_balance",
+    "blockchain.scripthash.get_history",
+    "blockchain.scripthash.get_mempool",
+    "blockchain.scripthash.listunspent",
+    "blockchain.scripthash.subscribe",
+    "blockchain.scripthash.unsubscribe",
+    "blockchain.transaction.get",
+    "blockchain.transaction.broadcast",
+    "blockchain.transaction.get_merkle",
+    "blockchain.estimatefee",
+    "blockchain.relayfee",
+];
+
+/// Internal JSON-RPC methods invoked by the Electrum backend/session on behalf
+/// of unauthenticated Electrum clients.
+pub const ELECTRUM_INTERNAL_RPCS: &[&str] = &[
+    "getrawtransaction",
+    "sendrawtransaction",
+    "getnetworkinfo",
+    "estimatefee",
+];
+
 pub fn server_version() -> String {
     format!("IronDivi {}", env!("CARGO_PKG_VERSION"))
 }
@@ -837,6 +871,34 @@ async fn send<O: Sink<String> + Unpin>(outgoing: &mut O, message: String) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn electrum_methods_matches_session_call_arms() {
+        let src = include_str!("session.rs");
+        let call_body = src
+            .split("async fn call(&mut self, method: &str")
+            .nth(1)
+            .and_then(|s| s.split("unknown method").next())
+            .expect("Session::call match block present");
+        let mut dispatched = std::collections::HashSet::new();
+        for line in call_body.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("\"server.")
+                || trimmed.starts_with("\"mempool.")
+                || trimmed.starts_with("\"blockchain.")
+            {
+                let m = trimmed
+                    .trim_start_matches('"')
+                    .split('"')
+                    .next()
+                    .expect("closing quote");
+                dispatched.insert(m);
+            }
+        }
+        let listed: std::collections::HashSet<&str> = ELECTRUM_METHODS.iter().copied().collect();
+        assert_eq!(listed.len(), ELECTRUM_METHODS.len());
+        assert_eq!(listed, dispatched);
+    }
 
     #[test]
     fn bounded_encoding_includes_escapes_envelope_and_error_id() {

@@ -320,6 +320,14 @@ async fn answer_blocking(
 }
 
 /// The router for every path but the JSON-RPC ones, without credentials:
+/// REST path prefixes exposed when `-rest` is enabled (unauthenticated read-only).
+pub const REST_ENDPOINTS: &[&str] = &["/rest/tx/", "/rest/block/notxdetails/", "/rest/block/"];
+
+/// Read-only JSON-RPC methods invoked internally by the REST router
+/// (`rest.rs` calls `RpcServer::handle_request` directly on these three
+/// methods without requiring RPC authentication).
+pub const REST_INTERNAL_RPCS: &[&str] = &["getrawtransaction", "getblock", "decoderawtransaction"];
+
 /// REST when `enabled` (Divi Core -rest, default off), else `404 Not Found`.
 /// A layer of `Extension<Arc<Semaphore>>` bounds the requests that read the
 /// chain, as the RPC server's router does with its request slots.
@@ -876,5 +884,28 @@ mod tests {
         let (status, _, _) =
             exchange_at(addr, "GET", &format!("/rest/block/{genesis}.hex"), "", "").await;
         assert_eq!(status, 200);
+    }
+
+    #[test]
+    fn rest_internal_rpcs_matches_call_sites() {
+        use std::collections::BTreeSet;
+        let src = include_str!("rest.rs");
+        let prod = src
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .expect("test module boundary");
+        let compact: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
+        let mut called = BTreeSet::new();
+        for chunk in compact.split("call(server,\"").skip(1) {
+            if let Some((method, _)) = chunk.split_once('"') {
+                called.insert(method);
+            }
+        }
+        let table: BTreeSet<&str> = REST_INTERNAL_RPCS.iter().copied().collect();
+        assert_eq!(table.len(), REST_INTERNAL_RPCS.len());
+        assert_eq!(
+            table, called,
+            "REST_INTERNAL_RPCS drifted from rest.rs call(server, ...) sites"
+        );
     }
 }

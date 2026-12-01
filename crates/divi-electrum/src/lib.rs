@@ -34,6 +34,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
 pub use backend::Backend;
+pub use session::{ELECTRUM_INTERNAL_RPCS, ELECTRUM_METHODS};
 
 /// Connection allocation over every listener together: ElectrumX's 1000
 /// sessions, the last 100 of them kept for peers holding few, and at most 32

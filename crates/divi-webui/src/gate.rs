@@ -23,7 +23,7 @@ use serde_json::Value;
 /// (`bip38encrypt` seals a wallet key under a caller-chosen passphrase;
 /// `setupmasternode` prints the masternode key as WIF); the web interface
 /// never makes them
-const KEY_EXPORTS: &[&str] = &[
+pub const KEY_EXPORTS: &[&str] = &[
     "dumpprivkey",
     "dumpwallet",
     "dumphdinfo",
@@ -33,7 +33,7 @@ const KEY_EXPORTS: &[&str] = &[
 ];
 
 /// Calls that only read, or compute from what they are given
-const READS: &[&str] = &[
+pub const READS: &[&str] = &[
     "help",
     "ping",
     "uptime",
@@ -119,7 +119,7 @@ const READS: &[&str] = &[
 /// Calls a wallet user makes: spending, receiving, locking, vaults, staking,
 /// and the owner's side of a masternode. Each needs an encrypted wallet.
 /// `addnode` is the one peer call kept, as the Settings page already sets it
-const WALLET_ACTIONS: &[&str] = &[
+pub const WALLET_ACTIONS: &[&str] = &[
     "encryptwallet",
     "walletpassphrase",
     "walletlock",
@@ -155,6 +155,53 @@ const WALLET_ACTIONS: &[&str] = &[
     "signmnbroadcast",
     "importmnbroadcast",
     "addnode",
+];
+
+/// Dispatched JSON-RPC methods reserved for the CLI node operator and always
+/// rejected by the WebUI gate regardless of wallet encryption status.
+pub const OPERATOR_ONLY: &[&str] = &[
+    "backupwallet",
+    "ban",
+    "clearbanned",
+    "disconnectnode",
+    "generateblock",
+    "invalidateblock",
+    "loadwallet",
+    "mnsync",
+    "prioritisetransaction",
+    "reconsiderblock",
+    "reverseblocktransactions",
+    "setban",
+    "setgenerate",
+    "setlogconfig",
+    "setmocktime",
+    "spork",
+    "stop",
+];
+
+/// Read entries kept in [`READS`] for WebUI status queries that do not go
+/// through `divi_rpc::RpcServer::dispatch`.
+pub const NON_DISPATCHED_WEBUI_READS: &[&str] = &["uptime"];
+
+/// Legacy/Core key-export method names kept in [`KEY_EXPORTS`] for fail-closed
+/// refusal even when not dispatched by [`divi_rpc::RpcServer`].
+pub const NON_DISPATCHED_KEY_EXPORTS: &[&str] = &["dumpwallet"];
+
+/// JSON-RPC methods invoked directly by internal WebUI route handlers via
+/// `call(&s, ...)` (bypassing `/api/rpc`).
+pub const DIRECT_WEBUI_BRIDGE_RPCS: &[&str] = &[
+    "addnode",
+    "backupwallet",
+    "getaddressbalance",
+    "getaddresstxids",
+    "getaddressutxos",
+    "getblockcount",
+    "getpqposture",
+    "planpqsweep",
+    "sendrawtransaction",
+    "setstakesplitthreshold",
+    "setstaking",
+    "walletlock",
 ];
 
 /// The longest full unlock the web interface grants, in seconds
@@ -207,12 +254,13 @@ mod tests {
     use serde_json::json;
 
     /// Every state a wallet can be in, and none
-    const STATES: [Option<&str>; 5] = [
+    const STATES: [Option<&str>; 6] = [
         None,
         Some("unencrypted"),
         Some("locked"),
         Some("unlocked"),
         Some("unlocked_for_staking"),
+        Some("unlocked-for-staking"),
     ];
 
     #[test]

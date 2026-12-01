@@ -84,11 +84,13 @@ pub use lite_wallet::LiteWalletRpc;
 pub use masternode::MasternodeRpc;
 pub use network::NetworkRpc;
 pub use protocol::{Params, Request, RequestId, Response};
+pub use rest::{REST_ENDPOINTS, REST_INTERNAL_RPCS};
 pub use server::{
     create_router_with_auth, rpc_access, start_server, start_server_with_peer_manager,
     start_server_with_peer_manager_and_setup, start_server_with_wallet_and_peer_manager,
     start_server_with_wallet_peer_and_staker, Caller, CallerTransport, DiagInfoCallback,
     LogConfigInfo, LogLevelsCallback, RpcConfig, RpcServer, ShutdownCallback, Subnet,
+    REGISTERED_METHODS, SAFE_MODE_FORBIDDEN_METHODS, WALLET_METHODS,
 };
 pub use staking::{StakingInfo, StakingRpc};
 pub use wallet::{TxSubmitError, WalletRpc};

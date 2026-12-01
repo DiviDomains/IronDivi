@@ -1616,7 +1616,7 @@ impl RpcServer {
     ) -> Result<serde_json::Value, Error> {
         // Divi Core's dispatcher refuses a wallet call without a wallet before
         // the call runs (rpcserver.cpp:1043-1047)
-        if WALLET_CALLS.contains(&method) && self.wallet.wallet_db().is_none() {
+        if WALLET_METHODS.contains(&method) && self.wallet.wallet_db().is_none() {
             return Err(RpcError::new(
                 codes::METHOD_NOT_FOUND,
                 "Method unavailable due to manually disabled wallet",
@@ -1625,7 +1625,7 @@ impl RpcServer {
         }
         // Then safe mode, for the calls Divi Core's table does not mark
         // okSafeMode (rpcserver.cpp:329-465, :1049-1054)
-        if NOT_IN_SAFE_MODE.contains(&method) {
+        if SAFE_MODE_FORBIDDEN_METHODS.contains(&method) {
             if let Some(refusal) = crate::warnings::safe_mode_refusal() {
                 return Err(RpcError::new(codes::FORBIDDEN_BY_SAFE_MODE, refusal).into());
             }
@@ -2264,9 +2264,149 @@ impl RpcServer {
     }
 }
 
+/// Every JSON-RPC method handled by [`RpcServer::dispatch`].
+pub const REGISTERED_METHODS: &[&str] = &[
+    "addmultisigaddress",
+    "addnode",
+    "addvault",
+    "allocatefunds",
+    "backupwallet",
+    "ban",
+    "bip38decrypt",
+    "bip38encrypt",
+    "bip38paperwallet",
+    "broadcaststartmasternode",
+    "clearbanned",
+    "createmultisig",
+    "createrawtransaction",
+    "debitvaultbyname",
+    "decoderawtransaction",
+    "decodescript",
+    "disconnectnode",
+    "dumphdinfo",
+    "dumpprivkey",
+    "encryptwallet",
+    "estimatefee",
+    "estimatepriority",
+    "estimatesmartfee",
+    "fundvault",
+    "generateblock",
+    "getaccount",
+    "getaccountaddress",
+    "getaddednodeinfo",
+    "getaddressbalance",
+    "getaddressdeltas",
+    "getaddressesbyaccount",
+    "getaddressesbylabel",
+    "getaddresshistory",
+    "getaddressinfo",
+    "getaddresstxids",
+    "getaddressutxos",
+    "getbalance",
+    "getbestblockhash",
+    "getblock",
+    "getblockchaininfo",
+    "getblockcount",
+    "getblockhash",
+    "getblockheader",
+    "getchaintips",
+    "getcoinavailability",
+    "getconnectioncount",
+    "getdiaginfo",
+    "getdifficulty",
+    "getimmaturebalance",
+    "getinfo",
+    "getinvalid",
+    "getkeypoolsize",
+    "getlitewalletinfo",
+    "getlogconfig",
+    "getlotteryblockwinners",
+    "getmasternodecount",
+    "getmasternodestatus",
+    "getmasternodewinners",
+    "getmempoolinfo",
+    "getmininginfo",
+    "getmintinginfo",
+    "getnettotals",
+    "getnetworkinfo",
+    "getnewaddress",
+    "getpeerinfo",
+    "getpeerscores",
+    "getpqposture",
+    "getrawchangeaddress",
+    "getrawmempool",
+    "getrawtransaction",
+    "getreceivedbyaccount",
+    "getreceivedbyaddress",
+    "getspentinfo",
+    "getstakesplitthreshold",
+    "getstakingstatus",
+    "gettransaction",
+    "gettxindex",
+    "gettxout",
+    "gettxoutsetinfo",
+    "getunconfirmedbalance",
+    "getwalletinfo",
+    "help",
+    "importaddress",
+    "importmnbroadcast",
+    "importprivkey",
+    "invalidateblock",
+    "keypoolrefill",
+    "listaccounts",
+    "listbanned",
+    "listlockunspent",
+    "listmasternodes",
+    "listmnbroadcasts",
+    "listreceivedbyaccount",
+    "listreceivedbyaddress",
+    "listsinceblock",
+    "listtransactions",
+    "listunspent",
+    "loadwallet",
+    "lockunspent",
+    "mnsync",
+    "ping",
+    "planpqsweep",
+    "prioritisetransaction",
+    "reclaimvaultfunds",
+    "reconsiderblock",
+    "removevault",
+    "rescanblockchain",
+    "reverseblocktransactions",
+    "sendfrom",
+    "sendmany",
+    "sendrawtransaction",
+    "sendtoaddress",
+    "setaccount",
+    "setban",
+    "setgenerate",
+    "setlogconfig",
+    "setmocktime",
+    "setstakesplitthreshold",
+    "setstaking",
+    "setupmasternode",
+    "signmessage",
+    "signmnbroadcast",
+    "signrawtransaction",
+    "signrawtransactionwithwallet",
+    "signtransactionwithaddresskey",
+    "spork",
+    "startmasternode",
+    "stop",
+    "validateaddress",
+    "validateaddresses",
+    "verifychain",
+    "verifymasternodesetup",
+    "verifymessage",
+    "walletlock",
+    "walletpassphrase",
+    "walletpassphrasechange",
+];
+
 /// The calls Divi Core's table does not mark okSafeMode: refused while a
 /// warning puts the server in safe mode (rpcserver.cpp:329-465)
-const NOT_IN_SAFE_MODE: &[&str] = &[
+pub const SAFE_MODE_FORBIDDEN_METHODS: &[&str] = &[
     "getblockheader",
     "sendrawtransaction",
     "signtransactionwithaddresskey",
@@ -2299,7 +2439,7 @@ const NOT_IN_SAFE_MODE: &[&str] = &[
 /// The calls Divi Core's table marks as needing a wallet (requiresWalletLock or
 /// requiresWalletInstance, rpcserver.cpp:329-465); without one they answer
 /// -32601 before they run (rpcserver.cpp:1043-1047)
-const WALLET_CALLS: &[&str] = &[
+pub const WALLET_METHODS: &[&str] = &[
     "addmultisigaddress",
     "addvault",
     "allocatefunds",
@@ -3352,7 +3492,52 @@ mod tests {
     use super::*;
     use crate::protocol::RequestId;
     use divi_storage::{ChainDatabase, ChainParams};
+    use std::collections::HashSet;
     use tempfile::tempdir;
+
+    #[test]
+    fn registered_methods_matches_dispatch_and_policy_tables() {
+        let src = include_str!("server.rs");
+        let dispatch_body = src
+            .split("\n        match method {")
+            .nth(1)
+            .and_then(|s| s.split("// Unknown method").next())
+            .expect("dispatch match block present");
+        let mut dispatched = HashSet::new();
+        for line in dispatch_body.lines() {
+            if line.starts_with("            \"") || line.starts_with("            | \"") {
+                let lhs = line.split("=>").next().unwrap_or("");
+                let mut rest = lhs;
+                while let Some(start) = rest.find('"') {
+                    let after = &rest[start + 1..];
+                    let end = after.find('"').expect("closing quote");
+                    dispatched.insert(&after[..end]);
+                    rest = &after[end + 1..];
+                }
+            }
+        }
+        let registered: HashSet<&str> = REGISTERED_METHODS.iter().copied().collect();
+        assert_eq!(
+            registered.len(),
+            REGISTERED_METHODS.len(),
+            "duplicate method in REGISTERED_METHODS"
+        );
+        assert_eq!(
+            registered, dispatched,
+            "REGISTERED_METHODS drifted from dispatch()"
+        );
+
+        for (label, table) in [
+            ("WALLET_METHODS", WALLET_METHODS),
+            ("SAFE_MODE_FORBIDDEN_METHODS", SAFE_MODE_FORBIDDEN_METHODS),
+        ] {
+            let mut seen = HashSet::new();
+            for &m in table {
+                assert!(seen.insert(m), "duplicate {m} in {label}");
+                assert!(registered.contains(m), "{m} in {label} is not registered");
+            }
+        }
+    }
 
     /// Once stop has begun no connection is taken, the call under way is
     /// answered, and the server returns when its connection has closed

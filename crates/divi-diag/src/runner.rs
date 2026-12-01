@@ -1389,7 +1389,7 @@ impl Parent {
         if !self.left_out.is_empty() {
             s.push_str("\n== Left out by the final scan (§6.3) ==\n");
             for (f, why) in &self.left_out {
-                s.push_str(&format!("{f}: {why}\n"));
+                s.push_str(&r.scrub(&format!("{f}: {why}\n")));
             }
         }
         if self.scanned {
@@ -1432,10 +1432,98 @@ impl Parent {
             let who = owners.get(&rel).map(String::as_str).unwrap_or("diag");
             m.push_str(&format!("{rel}\t{size}\t{h}\t{who}\n"));
         }
-        if let Ok(mut f) = open_in(&self.out, "02-manifest.txt") {
+        let tmp = self.out.join(".02-manifest.tmp");
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
             let _ = f.write_all(m.as_bytes());
+            let _ = f.sync_data();
+            let _ = fs::rename(&tmp, self.out.join("02-manifest.txt"));
         }
     }
+}
+
+/// One collected artifact to scrub, attribute, scan, summarize, and record in
+/// `02-manifest.txt`.
+#[derive(Debug, Clone)]
+pub struct PackageArtifact {
+    pub rel: String,
+    pub owner: String,
+    pub raw_content: String,
+}
+
+/// Outcome returned after running Step-1 redaction, Step-2 final scanning,
+/// `00-SUMMARY.txt`, and atomic `02-manifest.txt` generation.
+#[derive(Debug, Clone)]
+pub struct FinalizedPackage {
+    pub left_out: Vec<(String, String)>,
+}
+
+/// Run the full `divi-diag` Step-1 (`Redactor::scrub`), Step-2 (`Parent::final_scan`),
+/// `00-SUMMARY.txt`, and atomic `02-manifest.txt` finalization pipeline over
+/// `artifacts` in `out_dir`.
+pub fn finalize_collected_package(
+    out_dir: &Path,
+    ctx: Ctx,
+    salt: [u8; 32],
+    artifacts: &[PackageArtifact],
+    extra_secrets: Vec<scanner::Secret>,
+) -> Result<FinalizedPackage, String> {
+    let red = Arc::new(Redactor::new(salt, &ctx.known));
+    let mut p = Parent {
+        ctx,
+        red: red.clone(),
+        out: out_dir.to_path_buf(),
+        id: local_id(),
+        log: DiagLog { f: None, red },
+        done: Vec::new(),
+        owners: Arc::new(Mutex::new(BTreeMap::new())),
+        notes: Vec::new(),
+        started: util::now_secs(),
+        state: "complete",
+        left_out: Vec::new(),
+        scanned: true,
+        reported_start: None,
+        attached: Vec::new(),
+        attach_secrets: extra_secrets,
+    };
+    for artifact in artifacts {
+        if !safe_rel(&artifact.rel) {
+            return Err(format!("unsafe relative path {:?}", artifact.rel));
+        }
+        let scrubbed = p.red.scrub(&artifact.raw_content);
+        let path = p.out.join(&artifact.rel);
+        if let Some(parent) = path.parent() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|e| format!("{}: {}", artifact.rel, util::io_err(&e)))?;
+        }
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("{}: {}", artifact.rel, util::io_err(&e)))?;
+        f.write_all(scrubbed.as_bytes())
+            .map_err(|e| format!("{}: {}", artifact.rel, util::io_err(&e)))?;
+        p.owners
+            .lock()
+            .unwrap()
+            .insert(artifact.rel.clone(), artifact.owner.clone());
+    }
+    p.write_summary();
+    p.final_scan(&salt);
+    p.write_manifest();
+    Ok(FinalizedPackage {
+        left_out: p.left_out,
+    })
 }
 
 fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
