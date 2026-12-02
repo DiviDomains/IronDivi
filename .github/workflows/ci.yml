@@ -48,7 +48,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --bin irondivid --bin irondivi-cli
+      - run: |
+          set -euo pipefail
+          BUILD_JSON=$(mktemp)
+          BUILD_ERR=$(mktemp)
+          trap 'rm -f "$BUILD_JSON" "$BUILD_ERR"' EXIT
+          cargo build --release --bin irondivid --bin irondivi-cli \
+            --message-format=json -v >"$BUILD_JSON" 2>"$BUILD_ERR" \
+            || { cat "$BUILD_ERR" >&2; exit 1; }
+          bash tools/verify-build-json.sh --require-cli "$(pwd -P)" "$BUILD_JSON" "$BUILD_ERR"
 
   audit:
     name: Security Audit

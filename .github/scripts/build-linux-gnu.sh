@@ -26,7 +26,7 @@ case "$TARGET" in
 esac
 
 export DEBIAN_FRONTEND=noninteractive
-PKGS="build-essential clang libclang-dev curl git pkg-config ca-certificates binutils"
+PKGS="build-essential clang libclang-dev curl git pkg-config ca-certificates binutils jq"
 [ -n "$TRIPLE" ] && PKGS="$PKGS g++-$TRIPLE"
 apt-get update -qq
 apt-get install -y -qq $PKGS >/dev/null
@@ -48,7 +48,13 @@ fi
 # A16: an explicit build-id, and line tables in the copy kept unstripped
 export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,--build-id=sha1"
 export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
-cargo build --release --locked --target "$TARGET" --bin irondivid --bin irondivi-cli
+BUILD_JSON=$(mktemp)
+BUILD_ERR=$(mktemp)
+trap 'rm -f "$BUILD_JSON" "$BUILD_ERR"' EXIT
+cargo build --release --locked --target "$TARGET" --bin irondivid --bin irondivi-cli \
+  --message-format=json -v >"$BUILD_JSON" 2>"$BUILD_ERR" \
+  || { cat "$BUILD_ERR" >&2; exit 1; }
+"$(dirname "$0")/../../tools/verify-build-json.sh" --require-cli "$(pwd -P)" "$BUILD_JSON" "$BUILD_ERR"
 
 # Refuse a binary that needs a newer glibc than the build system's
 for bin in irondivid irondivi-cli; do

@@ -13,6 +13,14 @@
 use std::process::Command;
 
 fn main() {
+    let sanitize = |raw: String| -> String {
+        raw.lines()
+            .next()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii() && !c.is_ascii_control()))
+            .map(str::to_string)
+            .unwrap_or_else(|| "-".into())
+    };
     let out = |cmd: &str, args: &[&str]| -> String {
         Command::new(cmd)
             .args(args)
@@ -20,8 +28,7 @@ fn main() {
             .ok()
             .filter(|o| o.status.success())
             .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .map(sanitize)
             .unwrap_or_else(|| "-".into())
     };
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
@@ -36,7 +43,11 @@ fn main() {
         .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_hexdigit()))
         .unwrap_or_else(|| out("git", &["rev-parse", "--short=12", "HEAD"]));
     println!("cargo:rustc-env=IRONDIVID_GIT={}", git);
-    let env = |name: &str| std::env::var(name).unwrap_or_else(|_| "-".into());
+    let env = |name: &str| {
+        std::env::var(name)
+            .map(sanitize)
+            .unwrap_or_else(|_| "-".into())
+    };
     println!("cargo:rustc-env=IRONDIVID_TARGET={}", env("TARGET"));
     println!("cargo:rustc-env=IRONDIVID_PROFILE={}", env("PROFILE"));
     let flags = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();

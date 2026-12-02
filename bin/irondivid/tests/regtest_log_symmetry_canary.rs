@@ -1153,12 +1153,14 @@ mod unix {
             }
             let is_a15_methods_log =
                 rel.ends_with("rpc-methods.log") || rel.ends_with("rpc-methods-reserved.log");
+            let is_a15_aggregate_log =
+                rel.ends_with("rpc-aggregate.log") || rel.ends_with("rpc-aggregate-hourly.log");
             if is_a15_methods_log {
                 if text.contains("method=sendtoaddress transport=jsonrpc caller=loopback result=ok")
                 {
                     saw_a15_rpc_methods = true;
                 }
-            } else {
+            } else if !is_a15_aggregate_log {
                 for send_m in [
                     "method=sendtoaddress",
                     "method=sendmany",

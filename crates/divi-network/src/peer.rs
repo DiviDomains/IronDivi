@@ -375,7 +375,6 @@ impl LivePeerStats {
             v = now;
         }
         let new_used = v.saturating_sub(bytes);
-        self.deferred_peak.fetch_min(new_used, Ordering::Relaxed);
         // Room again: getdata waiting for this peer can be answered
         let max = crate::buffers::max_send_buffer();
         if v >= max && new_used < max {
@@ -519,21 +518,20 @@ impl PeerHandle {
         };
         let max = crate::buffers::max_send_buffer();
         // Admission is serialized; only the writer can reduce the charge here.
+        // Decay deferred_peak only under send_admission so send_written cannot
+        // overwrite a concurrent Deferred burst's peak with a stale lower count.
         let queued = &self.stats.send_queued_bytes;
         let used = queued.load(Ordering::Relaxed);
+        let peak = self
+            .stats
+            .deferred_peak
+            .fetch_min(used, Ordering::Relaxed)
+            .min(used);
         let fits = used.checked_add(size).is_some_and(|next| match kind {
             SendKind::Gossip => next <= max - max.div_ceil(8),
             SendKind::Deferred => used == 0 || used < max,
             SendKind::Required => {
-                if used < max {
-                    self.stats.deferred_peak.fetch_min(used, Ordering::Relaxed);
-                }
-                let ceil = self
-                    .stats
-                    .deferred_peak
-                    .load(Ordering::Relaxed)
-                    .max(max)
-                    .saturating_add(PROTOCOL_RESERVE_BYTES);
+                let ceil = peak.max(max).saturating_add(PROTOCOL_RESERVE_BYTES);
                 used == 0 || used < ceil
             }
         });
@@ -543,7 +541,7 @@ impl PeerHandle {
         if kind == SendKind::Deferred {
             self.stats
                 .deferred_peak
-                .fetch_max(used + size, Ordering::Relaxed);
+                .store(peak.max(used + size), Ordering::Relaxed);
         }
         queued.fetch_add(size, Ordering::Relaxed);
         permit.send(msg);

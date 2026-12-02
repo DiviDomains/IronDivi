@@ -743,28 +743,13 @@ impl BlockSync {
                 .collect();
             candidates.sort_unstable();
             let mut started = self.sync_started_peers.write();
-            let mut started_preferred = started
-                .iter()
-                .any(|id| peers.get(id).is_some_and(SyncPeer::preferred));
             candidates
                 .into_iter()
                 .filter(|id| {
-                    if started.contains(id) {
-                        return false;
-                    }
-                    let is_pref = peers.get(id).is_some_and(SyncPeer::preferred);
-                    let allow = if have_preferred {
-                        !started_preferred || recent
-                    } else {
-                        started.is_empty() || recent
-                    };
-                    if !allow {
+                    if started.contains(id) || !(started.is_empty() || recent) {
                         return false;
                     }
                     started.insert(*id);
-                    if is_pref {
-                        started_preferred = true;
-                    }
                     true
                 })
                 .collect()
@@ -921,8 +906,11 @@ impl BlockSync {
         }
     }
 
-    /// Rotate over live full peers, preferring outbound/whitelisted peers over
-    /// unpreferred inbound connections while never ranking unverified heights.
+    /// Rotate over live full peers during stall recovery or periodic sync checks
+    /// (`docs/divid-differences.md` P5, an `irondivid`-only policy while
+    /// `ask_peers_to_sync` keeps Divi Core's `!NodeSyncStarted() || recent` start
+    /// gate): exclude `-seednode` one-shot peers and prefer outbound/whitelisted
+    /// peers over unpreferred inbound connections without ranking unverified heights.
     fn select_sync_peer(&self) -> Option<PeerId> {
         let mut peers = self.peer_manager.full_history_peers();
         let handshaken = self.peer_heights.read();
@@ -932,7 +920,7 @@ impl BlockSync {
                 && !self.peer_manager.is_one_shot(*id)
         });
         drop(handshaken);
-        peers.sort_by_key(|id| {
+        peers.sort_by_cached_key(|id| {
             let unpreferred =
                 self.peer_manager.is_inbound(*id) && !self.peer_manager.is_whitelisted(*id);
             (unpreferred, *id)
@@ -4683,7 +4671,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn outbound_peer_is_asked_and_selected_even_after_inbound_peers() {
+    async fn outbound_peer_is_selected_ahead_of_inbound_peers_while_keeping_core_start_gate() {
         let dir = tempdir().unwrap();
         let db = Arc::new(ChainDatabase::open(dir.path()).unwrap());
         let params = ChainParams::for_network(
@@ -4693,31 +4681,48 @@ mod tests {
         let chain = Arc::new(Chain::new(db, params).unwrap());
         let pm = PeerManager::new(Default::default());
         let mut rxs = HashMap::new();
-        for (id, inbound) in [(1u64, true), (2u64, true), (3u64, false)] {
+        for (id, inbound, one_shot) in [
+            (1u64, true, false),
+            (2u64, true, false),
+            (3u64, false, true),
+            (4u64, false, false),
+        ] {
             let (tx, rx) = tokio::sync::mpsc::channel(16);
             let stats = crate::peer::LivePeerStats::default();
             stats
                 .services
                 .store(crate::constants::services::NODE_NETWORK, Ordering::Relaxed);
-            pm.insert_test_peer(crate::peer::PeerHandle {
-                id,
-                addr: format!("127.0.0.1:{}", 51470 + id).parse().unwrap(),
-                tx,
-                inbound,
-                stats: Arc::new(stats),
-            });
+            pm.insert_test_peer_with_flags(
+                crate::peer::PeerHandle {
+                    id,
+                    addr: format!("127.0.0.1:{}", 51470 + id).parse().unwrap(),
+                    tx,
+                    inbound,
+                    stats: Arc::new(stats),
+                },
+                one_shot,
+            );
             rxs.insert(id, rx);
         }
         let sync = BlockSync::new(chain, pm);
         sync.update_peer_height(1, 0);
         sync.update_peer_height(2, 0);
         sync.update_peer_height(3, 1);
+        sync.update_peer_height(4, 1);
         sync.begin_syncing_with_peer(1, full_node(true)).await;
         sync.begin_syncing_with_peer(2, full_node(true)).await;
         assert_eq!(getblocks_recipients(&mut rxs), vec![1]);
-        sync.begin_syncing_with_peer(3, full_node(false)).await;
-        assert_eq!(getblocks_recipients(&mut rxs), vec![3]);
-        assert_eq!(sync.select_sync_peer(), Some(3));
+        // Divi Core's NodeSyncStarted() gate: an old tip does not send a second
+        // initial getblocks when an outbound peer connects after peer 1 started.
+        let mut seed = full_node(false);
+        seed.one_shot = true;
+        sync.begin_syncing_with_peer(3, seed).await;
+        sync.begin_syncing_with_peer(4, full_node(false)).await;
+        assert!(getblocks_recipients(&mut rxs).is_empty());
+        // Stall-recovery selection prefers outbound peer 4 over inbound 1..=2 and skips one-shot 3.
+        assert_eq!(sync.select_sync_peer(), Some(4));
+        sync.stalled_sync_peers.write().insert(4);
+        assert_eq!(sync.select_sync_peer(), Some(1));
     }
 
     /// Whether the best block is recent enough for every peer to be asked is

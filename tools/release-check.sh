@@ -48,6 +48,22 @@ for bin in $SHIPPED; do
   fi
 done
 
+echo "release-check: build-script directives and non-test artifacts (host release pre-check)"
+# Early-warning host release check; .github/scripts/build-linux-gnu.sh runs the
+# same tools/verify-build-json.sh gate on every shipped --target release build.
+ws_root=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.workspace_root')
+release_json=$(mktemp)
+release_err=$(mktemp)
+trap 'rm -f "$release_json" "$release_err"' EXIT
+if ! cargo build --release --locked --message-format=json -v -p irondivid >"$release_json" 2>"$release_err"; then
+  echo "release-check: cargo build --release --locked -p irondivid failed" >&2
+  cat "$release_err" >&2
+  fail=1
+elif ! bash "$(dirname "$0")/verify-build-json.sh" "$ws_root" "$release_json" "$release_err"; then
+  echo "release-check: release build-script directives or non-test artifacts failed policy" >&2
+  fail=1
+fi
+
 echo "release-check: cargo deny check bans licenses sources"
 cargo deny check bans licenses sources || fail=1
 

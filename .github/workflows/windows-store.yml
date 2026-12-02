@@ -53,8 +53,16 @@ jobs:
           Remove-Item "target/precheck-msix" -Recurse -Force
 
       - name: Build Windows binaries
+        shell: bash
         run: |
-          cargo build --release --bin irondivid --bin irondivi-cli
+          set -euo pipefail
+          BUILD_JSON=$(mktemp)
+          BUILD_ERR=$(mktemp)
+          trap 'rm -f "$BUILD_JSON" "$BUILD_ERR"' EXIT
+          cargo build --release --bin irondivid --bin irondivi-cli \
+            --message-format=json -v >"$BUILD_JSON" 2>"$BUILD_ERR" \
+            || { cat "$BUILD_ERR" >&2; exit 1; }
+          bash tools/verify-build-json.sh --require-cli "$(pwd -P)" "$BUILD_JSON" "$BUILD_ERR"
         env:
           RUSTFLAGS: "-C link-arg=/DEBUG:NONE"
           LIBCLANG_PATH: "C:\\Program Files\\LLVM\\bin"

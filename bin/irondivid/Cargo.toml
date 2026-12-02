@@ -76,3 +76,6 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 sha2 = { workspace = true }
 # tests/electrum.rs: a WebSocket client
 tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+# tests/tasks_lint.rs: AST-exact #[cfg(test)] stripping
+proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
+syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "visit"] }

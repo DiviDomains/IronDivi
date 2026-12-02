@@ -1618,7 +1618,16 @@ impl PeerManager {
     /// Register a peer handle directly (tests capture its outbound messages).
     #[cfg(test)]
     pub(crate) fn insert_test_peer(&self, handle: PeerHandle) {
-        self.peers_w().insert(handle.id, handle);
+        self.insert_test_peer_with_flags(handle, false);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_peer_with_flags(&self, handle: PeerHandle, one_shot: bool) {
+        let id = handle.id;
+        self.peers_w().insert(id, handle);
+        if one_shot {
+            self.one_shot_peers.write().insert(id);
+        }
     }
 
     /// Drop a test peer, as a disconnect does
